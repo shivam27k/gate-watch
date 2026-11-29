@@ -177,6 +177,7 @@ Find your camera's RTSP URL in its manual or on a site like iSpyConnect's camera
 ## Troubleshooting
 
 - **No frames / "unreachable" message:** check the IP, login and that the camera is on the same network. Test the stream with VLC using the same RTSP URL.
+- **It worked, then stopped ("unreachable"):** the camera's IP address probably changed because your router handed out a new one. Reserve a fixed address for the camera/NVR in your router's DHCP settings ("address reservation" or "static lease") so it never moves, then set `NVR_HOST` to it. To find it again, scan your network for port 554 (RTSP).
 - **Digest/401 errors:** wrong password, or the camera locked the account after too many tries.
 - **Nothing alerts:** run `preview_zone.py` and check the zone covers the floor where people stand; check the bot is `arm`ed (`status`).
 - **Container restarts:** `docker compose logs gatewatch`.
