@@ -82,18 +82,117 @@ def test_member_cannot_use_owner_commands(env, cmd):
     assert store.camera("car")["schedule"] is None and store.get_setting("report_time") is None
 
 
-def test_owner_adds_and_removes_member(env):
+def test_owner_adds_member_with_nickname_and_removes_by_id_or_nickname(env):
     ctl, tg, store, _ = env
-    say(ctl, OWNER, "allow 5")
-    assert store.is_member("5") and tg.to("5") and "added" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "allow 5")                                   # nickname is required
+    assert not store.is_member("5") and "nickname" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "allow 5 Mom")
+    assert store.member("5")["nickname"] == "mom" and "mom" in tg.to("5")[-1].lower()
+    assert "added" in tg.to(OWNER)[-1].lower()
     say(ctl, "5", "status")
     assert tg.to("5")[-1]
-    say(ctl, OWNER, "allow abc")
+    say(ctl, OWNER, "allow abc kid")
     assert not store.is_member("abc") and "id" in tg.to(OWNER)[-1].lower()
-    say(ctl, OWNER, "removemember 5")
+    say(ctl, OWNER, "removemember mom")                          # by nickname
     assert not store.is_member("5")
+    say(ctl, OWNER, "allow 5 mom")
+    say(ctl, OWNER, "removemember 5")                            # by id
+    assert not store.is_member("5")
+    say(ctl, OWNER, "removemember nobody")
+    assert "nobody" in tg.to(OWNER)[-1]
+
+
+@pytest.mark.parametrize("nick", ["my mom", "12345", "owner", "x" * 21, "café"])
+def test_bad_nicknames_rejected(env, nick):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, f"allow 5 {nick}")
+    assert not store.is_member("5") and tg.to(OWNER)[-1]
+
+
+def test_nicknames_are_unique_and_case_insensitive(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "allow 5 mom")
+    say(ctl, OWNER, "allow 6 MOM")
+    assert not store.is_member("6") and "already" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "allow 5 someone")                           # already a member under another nickname
+    assert store.member("5")["nickname"] == "mom" and "rename" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "allow 6 dad")
+    say(ctl, OWNER, "rename dad mom")
+    assert store.member("6")["nickname"] == "dad"
+    say(ctl, OWNER, "rename dad papa")
+    assert store.member("6")["nickname"] == "papa"
+
+
+def test_members_list_shows_nicknames_and_admins(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "allow 5 mom")
+    say(ctl, OWNER, "admin 7 dad")
+    text = tg.to(OWNER)[-1]
     say(ctl, OWNER, "members")
-    assert MEMBER in tg.to(OWNER)[-1]
+    text = tg.to(OWNER)[-1]
+    assert "mom" in text and "5" in text and "dad" in text and "admin" in text.lower() and MEMBER in text
+
+
+def test_owner_cannot_be_removed_or_renamed(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "removemember 1")
+    assert "owner" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "allow 1 boss")
+    assert not store.is_member("1") and "owner" in tg.to(OWNER)[-1].lower()
+
+
+def test_stranger_name_is_offered_as_a_hint(env):
+    ctl, tg, store, _ = env
+    ctl.handle({"chat_id": "9", "name": "Bob", "text": "hi", "photo_file_id": None, "callback_id": None})
+    say(ctl, OWNER, "allow 9")
+    assert "Bob" in tg.to(OWNER)[-1]
+
+
+# --- admins ------------------------------------------------------------------
+def test_admins_can_manage_but_not_other_admins(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "admin 7 dad")                               # new id + nickname -> member and admin
+    assert store.is_admin("7") and store.member("dad")["chat_id"] == "7" and tg.to("7")
+    say(ctl, OWNER, "admin 2")                                   # promote the existing member (MEMBER = "2")
+    assert store.is_admin("2")
+    say(ctl, "7", "allow 8 kid")                                 # admin adds a member
+    assert store.is_member("8")
+    say(ctl, "7", "schedule 22:00-06:00")                        # and changes settings
+    assert store.get_setting("schedule") == "22:00-06:00"
+    say(ctl, "7", "admin 8")                                     # but cannot make admins
+    assert not store.is_admin("8") and "owner" in tg.to("7")[-1].lower()
+    say(ctl, "7", "removeadmin 2")
+    assert store.is_admin("2")
+    say(ctl, "7", "removemember 2")                              # cannot remove another admin
+    assert store.is_member("2") and "owner" in tg.to("7")[-1].lower()
+    say(ctl, "7", "rename 2 bob")
+    assert store.member("2")["nickname"] != "bob"
+
+
+def test_owner_demotes_admin_who_stays_a_member(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "admin 7 dad")
+    say(ctl, OWNER, "removeadmin dad")
+    assert store.is_member("7") and not store.is_admin("7")
+    say(ctl, "7", "allow 8 kid")                                 # lost admin powers
+    assert not store.is_member("8")
+
+
+def test_members_cannot_use_admin_commands(env):
+    ctl, tg, store, _ = env
+    for cmd in ("admin 5 x", "removeadmin 2", "rename 2 zed", "allow 5 x"):
+        say(ctl, MEMBER, cmd)
+        assert "owner" in tg.to(MEMBER)[-1].lower()
+    assert store.members() == [MEMBER]
+
+
+def test_admins_get_alert_recipients_and_nickname_in_broadcasts(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "allow 5 mom")
+    say(ctl, "5", "pause 1h")
+    assert "mom" in tg.broadcasts[-1]                            # nickname instead of Telegram name
+    say(ctl, OWNER, "admin 7 dad")
+    assert "7" in store.members() and "5" in store.members()
 
 
 # --- pause / resume ----------------------------------------------------------

@@ -161,7 +161,7 @@ Send `/menu` to your bot for buttons, or type the commands. Anyone approved can 
 | `/resume` | start watching again |
 | `/cameras` | list cameras and their settings |
 
-| Owner only | |
+| Owner and admins | |
 |---|---|
 | `/schedule 22:00-06:00` | only watch between those hours (overnight is fine) |
 | `/schedule always` | watch 24 hours |
@@ -171,11 +171,22 @@ Send `/menu` to your bot for buttons, or type the commands. Anyone approved can 
 | `/zone car` | redraw a camera's zone (see below) |
 | `/scan` | look for new cameras and add them (see below) |
 | `/removecam car` | stop watching a camera (asks you to confirm) |
-| `/allow <id>`, `/removemember <id>`, `/members` | who gets alerts |
+| `/allow <id> <nickname>`, `/removemember <id or nickname>`, `/rename <id or nickname> <new nickname>`, `/members` | who gets alerts |
+
+| Owner only | |
+|---|---|
+| `/admin <id or nickname> [nickname]` | make someone an admin (a new person needs a nickname too) |
+| `/removeadmin <id or nickname>` | take admin away; they stay a member |
 
 ### Adding family
 
-The bot is not open to everyone: it sends photos from your home. Someone who messages the bot gets a reply with **their own chat ID** and a request to share it with you. You are not notified, so strangers can't spam you. To approve them, send `/allow 123456789`. They get every alert and can use the "anyone approved" commands. Only the owner can approve or remove people.
+The bot is not open to everyone: it sends photos from your home. Someone who messages the bot gets a reply with **their own chat ID** and a request to share it with you. You are not notified, so strangers can't spam you. To approve them, send `/allow 123456789 mom`. The nickname is required: it's how you and the bot recognise them (alerts and pause messages say "Paused by mom"). They get every alert and can use the "anyone approved" commands.
+
+**Nicknames** are lowercase letters, numbers, `-` or `_` (up to 20 characters), can't be only digits, and must be unique. Anywhere a command takes a person you can use either their chat ID or their nickname, for example `/removemember mom`.
+
+### Admins
+
+The owner (the chat ID in `.env`) can make people admins with `/admin 123456789 dad` (or `/admin mom` for someone already added). Admins can do everything the owner can (settings, zones, cameras, adding and removing members) except make or remove admins, and they can't change the owner or other admins. Only the owner can undo it, with `/removeadmin dad`.
 
 ### Redrawing a zone from Telegram
 

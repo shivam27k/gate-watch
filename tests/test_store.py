@@ -38,6 +38,36 @@ def test_members(tmp_path):
     assert s.members() == []
 
 
+def test_member_nicknames_admins_and_lookup(tmp_path):
+    s = Store(str(tmp_path / "s.db"))
+    s.add_member("5", "mom")
+    s.add_member("6", "dad", admin=True)
+    assert s.member("5")["nickname"] == "mom" and s.member("MOM")["chat_id"] == "5"   # by id or nickname
+    assert s.member("nobody") is None
+    assert s.is_admin("6") and not s.is_admin("5") and not s.is_admin("99")
+    assert [(r["chat_id"], r["nickname"], r["admin"]) for r in s.member_rows()] == [("5", "mom", False), ("6", "dad", True)]
+    assert s.members() == ["5", "6"]
+    s.set_admin("5", True)
+    s.set_nickname("5", "mum")
+    assert s.is_admin("5") and s.member("mum")["chat_id"] == "5" and s.member("mom") is None
+    assert s.nickname_taken("DAD") and s.nickname_taken("mum") and not s.nickname_taken("mum", except_id="5")
+    assert not s.nickname_taken("kid")
+
+
+def test_old_database_without_nickname_columns_still_works(tmp_path):
+    import sqlite3
+    p = str(tmp_path / "old.db")
+    c = sqlite3.connect(p)
+    c.execute("CREATE TABLE members (chat_id TEXT PRIMARY KEY)")
+    c.execute("INSERT INTO members VALUES ('7')")
+    c.commit()
+    c.close()
+    s = Store(p)
+    assert s.members() == ["7"] and s.member("7")["nickname"] is None and not s.is_admin("7")
+    s.set_nickname("7", "gran")
+    assert s.member("gran")["chat_id"] == "7"
+
+
 def test_camera_crud_keeps_zone_and_order(tmp_path):
     s = Store(str(tmp_path / "s.db"))
     zone = [[0.1, 0.2], [0.9, 0.2], [0.5, 0.9]]

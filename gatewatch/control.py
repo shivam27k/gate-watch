@@ -3,6 +3,7 @@
 Pure logic over a `tg` client (send, send_text, send_photo_bytes, answer_callback, download)
 and a `Store`, so it can be tested with fakes."""
 import logging
+import re
 
 from .scan import name_error, new_streams
 from .schedule import ALWAYS, parse_duration, parse_hhmm, parse_window
@@ -12,7 +13,10 @@ from .zonemap import ZoneMapError, aspect_ok, zone_from_jpeg
 log = logging.getLogger("gatewatch")
 STRANGER_REPLY_GAP_S = 600
 
-OWNER_ONLY = {"allow", "removemember", "members", "reporttime", "zone", "dwell", "scan", "removecam"}
+STAFF = ("owner", "admin")   # roles that may change settings
+STAFF_ONLY = {"allow", "removemember", "members", "rename", "reporttime", "zone", "dwell", "scan", "removecam"}
+OWNER_STRICT = {"admin", "removeadmin"}   # only the owner may make or remove admins
+RESERVED_NICKS = {"owner", "admin", "me", "all"}
 USAGE_PAUSE = "Use /pause, /pause 2h, /pause 30m or /pause until 06:00."
 USAGE_SCHEDULE = ("Set watch hours like /schedule 22:00-06:00 (HH:MM-HH:MM, overnight is fine), "
                   "or /schedule always for 24 hours. For one camera: /schedule car 00:00-06:00, "
@@ -34,6 +38,7 @@ class Controller:
         self.clock, self.services = clock, services
         self._bg = background or (lambda fn: fn())    # run slow jobs (scans) off the main loop
         self._stranger_last = {}
+        self._stranger_names = {}   # chat id -> Telegram name, shown as a hint when the owner approves them
         self.flows = {}     # per-chat conversations (zone drawing, adding a camera)
         self.scanned = {}   # (host, channel) -> stream found by the last scan
 
@@ -42,21 +47,31 @@ class Controller:
         cid = str(u["chat_id"])
         if u.get("callback_id"):
             self.tg.answer_callback(u["callback_id"])
-        role = "owner" if cid == self.owner else "member" if self.store.is_member(cid) else "stranger"
+        role = self._role(cid)
         if role == "stranger":
+            self._stranger_names[cid] = u.get("name") or ""
             return self._stranger(cid)
         text = (u.get("text") or "").strip()
-        name = u.get("name") or "Someone"
+        row = self.store.member(cid) if role != "owner" else None
+        name = (row and row["nickname"]) or u.get("name") or "Someone"     # nickname beats Telegram name
         if self._flow(cid, u):
             return
         cmd, args = self._parse(text)
         handler = getattr(self, f"cmd_{cmd}", None) if cmd else None
         if handler is None:
             return self.tg.send(cid, "I didn't get that. Send /menu to see what I can do.")
-        needs_owner = cmd in OWNER_ONLY or (cmd == "schedule" and args)
-        if needs_owner and role != "owner":
+        if cmd in OWNER_STRICT and role != "owner":
             return self.tg.send(cid, "That's for the owner only.")
+        if (cmd in STAFF_ONLY or (cmd == "schedule" and args)) and role not in STAFF:
+            return self.tg.send(cid, "That's for the owner or an admin only.")
         handler(cid, name, args, role)
+
+    def _role(self, cid):
+        if cid == self.owner:
+            return "owner"
+        if self.store.is_admin(cid):
+            return "admin"
+        return "member" if self.store.is_member(cid) else "stranger"
 
     @staticmethod
     def _parse(text):
@@ -81,17 +96,19 @@ class Controller:
     def cmd_menu(self, cid, name, args, role):
         rows = [[("Status", "status"), ("Pause 1h", "pause 1h"), ("Resume", "resume")],
                 [("Cameras", "cameras"), ("Help", "help")]]
-        if role == "owner":
+        if role in STAFF:
             rows += [[("Watch hours", "schedule"), ("Scan for cameras", "scan")],
                      [("Members", "members"), ("Report time", "reporttime")]]
         self.tg.send(cid, "What would you like to do?", rows)
 
     def cmd_help(self, cid, name, args, role):
         lines = [f"/{c} - {d}" for c, d in COMMANDS]
-        extra = ("\nOwner only: /allow <id>, /removemember <id>, /dwell <camera> <seconds>, "
-                 "/removecam <camera>.")
+        extra = ("\nOwner and admins: /allow <id> <nickname>, /removemember <id or nickname>, "
+                 "/rename <id or nickname> <new nickname>, /dwell <camera> <seconds>, /removecam <camera>."
+                 + ("\nOwner only: /admin <id or nickname> [nickname], /removeadmin <id or nickname>."
+                    if role == "owner" else ""))
         self.tg.send(cid, "I watch your cameras and alert you when a person is in a watched area.\n\n"
-                          + "\n".join(lines) + (extra if role == "owner" else ""))
+                          + "\n".join(lines) + (extra if role in STAFF else ""))
 
     def cmd_status(self, cid, name, args, role):
         n = len(self.store.events_since(self.clock().timestamp() - 86400))
@@ -99,7 +116,7 @@ class Controller:
 
     def cmd_cameras(self, cid, name, args, role):
         buttons = None
-        if role == "owner":
+        if role in STAFF:
             buttons = [[(f"Redraw {c['name']}", f"zone {c['name']}"), (f"Remove {c['name']}", f"removecam {c['name']}")]
                        for c in self.store.cameras()]
         self.tg.send(cid, state_summary(self.store, self.clock()), buttons)
@@ -235,8 +252,8 @@ class Controller:
                 self.tg.send_photo_bytes(cid, jpg, caption, buttons)
 
     def _add_pressed(self, cid, text):
-        if cid != self.owner:
-            self.tg.send(cid, "That's for the owner only.")
+        if self._role(cid) not in STAFF:
+            self.tg.send(cid, "That's for the owner or an admin only.")
             return True
         try:
             _, host, channel = text.split(":")
@@ -322,9 +339,9 @@ class Controller:
     def cmd_schedule(self, cid, name, args, role):
         if not args:
             presets = [[("24 hours", "schedule always"), ("10pm-6am", "schedule 22:00-06:00"),
-                        ("12am-6am", "schedule 00:00-06:00")]] if role == "owner" else None
+                        ("12am-6am", "schedule 00:00-06:00")]] if role in STAFF else None
             return self.tg.send(cid, state_summary(self.store, self.clock())
-                                + ("\n\n" + USAGE_SCHEDULE if role == "owner" else ""), presets)
+                                + ("\n\n" + USAGE_SCHEDULE if role in STAFF else ""), presets)
         cam = self.store.camera(args[0])
         if cam is not None or (len(args) > 1 and not args[0][:1].isdigit() and args[0] not in ("always", "24h", "off")):
             if cam is None:
@@ -361,21 +378,123 @@ class Controller:
         self.tg.send(cid, f"The daily report will now go out at {m // 60:02d}:{m % 60:02d} (India time).")
 
     # members ---------------------------------------------------------------
+    def _nick_error(self, nick, except_id=None):
+        """None if `nick` is a usable, unique nickname, else what's wrong with it."""
+        if not re.fullmatch(r"[a-z0-9_-]{1,20}", nick):
+            return "Nicknames use lowercase letters, numbers, - or _, up to 20 characters (for example: mom)."
+        if nick.isdigit():
+            return "A nickname can't be only numbers: it could be mistaken for a chat ID."
+        if nick in RESERVED_NICKS:
+            return f"'{nick}' is reserved. Pick another nickname."
+        if self.store.nickname_taken(nick, except_id):
+            return f"There's already someone called {nick}. Nicknames must be unique."
+        return None
+
+    @staticmethod
+    def _label(row):
+        return f"{row['nickname']} ({row['chat_id']})" if row["nickname"] else row["chat_id"]
+
     def cmd_allow(self, cid, name, args, role):
         if not args or not args[0].isdigit():
-            return self.tg.send(cid, "Use /allow followed by their chat ID (numbers only). "
-                                     "They get it by sending the bot a message.")
-        self.store.add_member(args[0])
-        self.tg.send(args[0], "You've been added. You'll now get alerts. Send /menu to see what you can do.")
-        self.tg.send(cid, f"Added {args[0]}. I've told them.")
+            return self.tg.send(cid, "Use /allow <chat id> <nickname>, for example /allow 123456789 mom. "
+                                     "They get their chat ID by sending the bot a message.")
+        target = args[0]
+        if target == self.owner:
+            return self.tg.send(cid, "That's the owner, who already has full access.")
+        existing = self.store.member(target)
+        if existing:
+            return self.tg.send(cid, f"{self._label(existing)} is already added. "
+                                     "Use /rename to change the nickname.")
+        nick = " ".join(args[1:]).lower()
+        if not nick:
+            hint = self._stranger_names.get(target)
+            return self.tg.send(cid, f"Give them a nickname so you can recognise them, for example: "
+                                     f"/allow {target} mom" + (f" (their Telegram name is {hint})" if hint else ""))
+        err = self._nick_error(nick)
+        if err:
+            return self.tg.send(cid, err)
+        self.store.add_member(target, nick)
+        self.tg.send(target, f"You've been added as {nick}. You'll now get alerts. Send /menu to see what you can do.")
+        self.tg.send(cid, f"Added {nick} ({target}). I've told them.")
+
+    def _target(self, cid, role, args, action):
+        """Resolve a person (chat id or nickname) for remove/rename. Returns the row, or None after replying."""
+        ref = args[0] if args else ""
+        if not ref:
+            self.tg.send(cid, f"Use /{action} followed by their chat ID or nickname. See /members.")
+            return None
+        if ref == self.owner:
+            self.tg.send(cid, "That's the owner and can't be changed here.")
+            return None
+        row = self.store.member(ref)
+        if row is None:
+            self.tg.send(cid, f"I don't know anyone called '{ref}'. See /members.")
+            return None
+        if row["admin"] and role != "owner":
+            self.tg.send(cid, "Only the owner can change an admin.")
+            return None
+        return row
 
     def cmd_removemember(self, cid, name, args, role):
-        if not args or not args[0].isdigit():
-            return self.tg.send(cid, "Use /removemember followed by their chat ID. See /members.")
-        self.store.remove_member(args[0])
-        self.tg.send(cid, f"Removed {args[0]}.")
+        row = self._target(cid, role, args, "removemember")
+        if row:
+            self.store.remove_member(row["chat_id"])
+            self.tg.send(cid, f"Removed {self._label(row)}. They no longer get alerts.")
+
+    def cmd_rename(self, cid, name, args, role):
+        row = self._target(cid, role, args, "rename")
+        if not row:
+            return
+        nick = " ".join(args[1:]).lower()
+        err = self._nick_error(nick, except_id=row["chat_id"]) if nick else "Use /rename <person> <new nickname>."
+        if err:
+            return self.tg.send(cid, err)
+        self.store.set_nickname(row["chat_id"], nick)
+        self.tg.send(cid, f"{self._label(row)} is now called {nick}.")
 
     def cmd_members(self, cid, name, args, role):
-        ids = self.store.members()
-        self.tg.send(cid, "Members who get alerts: " + (", ".join(ids) if ids else "none besides you")
-                     + ".\nAdd with /allow <id>, remove with /removemember <id>.")
+        rows = self.store.member_rows()
+        lines = [f"- {r['nickname'] or 'no nickname'} ({r['chat_id']})" + (" - admin" if r["admin"] else "")
+                 for r in rows]
+        self.tg.send(cid, f"Owner: {self.owner}\n" + ("\n".join(lines) if lines else "No other members yet.")
+                     + "\n\nAdd: /allow <id> <nickname>. Remove: /removemember <id or nickname>. "
+                       "Rename: /rename <id or nickname> <new nickname>.")
+
+    # admins (owner only) ---------------------------------------------------------
+    def cmd_admin(self, cid, name, args, role):
+        ref = args[0] if args else ""
+        if not ref:
+            return self.tg.send(cid, "Use /admin <chat id or nickname>. For someone not added yet, "
+                                     "give a nickname too: /admin 123456789 dad.")
+        if ref == self.owner:
+            return self.tg.send(cid, "That's the owner, who already has full access.")
+        row = self.store.member(ref)
+        if row is None:
+            if not ref.isdigit():
+                return self.tg.send(cid, f"I don't know anyone called '{ref}'. See /members.")
+            nick = " ".join(args[1:]).lower()
+            if not nick:
+                hint = self._stranger_names.get(ref)
+                return self.tg.send(cid, f"Give them a nickname too: /admin {ref} dad"
+                                         + (f" (their Telegram name is {hint})" if hint else ""))
+            err = self._nick_error(nick)
+            if err:
+                return self.tg.send(cid, err)
+            self.store.add_member(ref, nick, admin=True)
+            row = self.store.member(ref)
+        elif row["admin"]:
+            return self.tg.send(cid, f"{self._label(row)} is already an admin.")
+        else:
+            self.store.set_admin(row["chat_id"], True)
+        self.tg.send(row["chat_id"], "You're now an admin. You can change settings, add people and manage "
+                                     "cameras. Send /help to see everything.")
+        self.tg.send(cid, f"{self._label(row)} is now an admin.")
+
+    def cmd_removeadmin(self, cid, name, args, role):
+        row = self.store.member(args[0]) if args else None
+        if row is None or not row["admin"]:
+            return self.tg.send(cid, "That person isn't an admin. See /members.")
+        self.store.set_admin(row["chat_id"], False)
+        self.tg.send(row["chat_id"], "You're no longer an admin, but you still get alerts.")
+        self.tg.send(cid, f"{self._label(row)} is no longer an admin. They stay a member; "
+                          "use /removemember to remove them completely.")
