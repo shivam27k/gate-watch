@@ -138,7 +138,7 @@ def main():
     import json
 
     from .config import Config
-    from .control import COMMANDS, Controller
+    from .control import Controller
     from .detector import Detector, save_snapshot
     from .store import Store
     from .telegram import Telegram
@@ -150,9 +150,9 @@ def main():
     if os.path.exists(cfg.cameras_file):
         store.import_cameras_if_empty(json.load(open(cfg.cameras_file)))
     tg = Telegram(cfg.tg_token, lambda: [cfg.tg_chat_id, *store.members()])
-    tg.set_commands(COMMANDS)
     controller = Controller(tg, store, cfg.tg_chat_id, lambda: datetime.now(IST), services=Services(cfg, store),
                             background=lambda fn: threading.Thread(target=fn, daemon=True).start())
+    controller.refresh_menus()          # Telegram's menu button, tailored to each person's role
     manager = CameraManager(store, tg, Detector(), cfg, save_snapshot)
     manager.sync()
     tg.send_text("Watch started for: " + (", ".join(c["name"] for c in store.cameras()) or "no cameras yet")

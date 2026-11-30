@@ -177,6 +177,11 @@ Send `/menu` to your bot for buttons, or type the commands. Anyone approved can 
 |---|---|
 | `/admin <id or nickname> [nickname]` | make someone an admin (a new person needs a nickname too) |
 | `/removeadmin <id or nickname>` | take admin away; they stay a member |
+| `/myname shivam` | set your own nickname (used in alerts, pause messages and `/members`) |
+
+### The menu
+
+Telegram's **Menu** button (next to the text box) lists every command you're allowed to use, so people only see what applies to them: members see the everyday commands, admins also see the settings commands, and the owner sees everything. `/menu` shows the same things as tap-able buttons; buttons for commands that need more detail (like adding a member) reply with how to use them. The list updates itself when someone is added, promoted, demoted or removed.
 
 ### Adding family
 
@@ -246,6 +251,8 @@ Find your camera's RTSP URL in its manual or on a site like iSpyConnect's camera
 pip install pytest
 python -m pytest
 ```
+
+**Adding a bot command:** write a `cmd_<name>` method on `Controller` in `gatewatch/control.py` and add one row for it to `REGISTRY` in the same file (description, who may use it, button label). The Telegram menu, `/menu` buttons, `/help` and the permission checks are all generated from `REGISTRY`, and a test fails if a command and its row don't match, so the menus can't drift out of date.
 
 The decision logic (zone test, dwell, cooldown, commands, report) is covered by unit tests with fake cameras and a fake Telegram. The RTSP reader, the YOLO model and real Telegram calls are not covered by tests.
 

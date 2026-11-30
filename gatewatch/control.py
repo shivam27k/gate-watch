@@ -4,6 +4,7 @@ Pure logic over a `tg` client (send, send_text, send_photo_bytes, answer_callbac
 and a `Store`, so it can be tested with fakes."""
 import logging
 import re
+from collections import namedtuple
 
 from .scan import name_error, new_streams
 from .schedule import ALWAYS, parse_duration, parse_hhmm, parse_window
@@ -14,23 +15,63 @@ log = logging.getLogger("gatewatch")
 STRANGER_REPLY_GAP_S = 600
 
 STAFF = ("owner", "admin")   # roles that may change settings
-STAFF_ONLY = {"allow", "removemember", "members", "rename", "reporttime", "zone", "dwell", "scan", "removecam"}
-OWNER_STRICT = {"admin", "removeadmin"}   # only the owner may make or remove admins
 RESERVED_NICKS = {"owner", "admin", "me", "all"}
+
+# One row per command: this is the single source of truth for Telegram's menu button, the in-chat
+# buttons, /help and who may use what. A test fails if a cmd_* handler and a row don't match, so a new
+# command can't be forgotten here.
+#   level: "all" = any approved person, "staff" = owner or admin, "owner" = owner only
+#   label: text of the button in /menu (None = no button)    press: what the button sends
+#   hidden: leave out of Telegram's menu and /help (aliases)
+Cmd = namedtuple("Cmd", "name desc level label press hidden")
+
+
+def _c(name, desc, level="all", label=None, press=None, hidden=False):
+    return Cmd(name, desc, level, label, press or name, hidden)
+
+
+REGISTRY = [
+    _c("menu", "Show the menu buttons"),
+    _c("status", "What's happening now", label="Status"),
+    _c("pause", "Pause watching, e.g. /pause 2h or /pause until 06:00", label="Pause 1h", press="pause 1h"),
+    _c("resume", "Start watching again", label="Resume"),
+    _c("cameras", "List cameras and their settings", label="Cameras"),
+    _c("schedule", "Show watch hours (owner/admin can set them: /schedule 22:00-06:00)", label="Watch hours"),
+    _c("help", "What I can do", label="Help"),
+    _c("start", "Show the menu buttons", hidden=True),
+    _c("arm", "Same as /resume", hidden=True),
+    _c("disarm", "Same as /pause", hidden=True),
+    _c("reporttime", "Daily report time, e.g. /reporttime 18:30", "staff", "Report time"),
+    _c("zone", "Redraw a camera's zone", "staff", "Redraw zone"),
+    _c("scan", "Look for new cameras and add them", "staff", "Scan for cameras"),
+    _c("dwell", "How long a person must stay before an alert: /dwell car 5", "staff", "Stay time"),
+    _c("removecam", "Stop watching a camera", "staff", "Remove camera"),
+    _c("members", "Who gets alerts", "staff", "Members"),
+    _c("allow", "Add someone: /allow <chat id> <nickname>", "staff", "Add member"),
+    _c("removemember", "Remove someone (chat id or nickname)", "staff", "Remove member"),
+    _c("rename", "Change a nickname: /rename <person> <new nickname>", "staff", "Rename member"),
+    _c("admin", "Make someone an admin: /admin <person> [nickname]", "owner", "Make admin"),
+    _c("removeadmin", "Take admin away (they stay a member)", "owner", "Remove admin"),
+    _c("myname", "Set your own nickname: /myname shivam", "owner", "My nickname"),
+]
+STAFF_ONLY = {c.name for c in REGISTRY if c.level == "staff"}
+OWNER_STRICT = {c.name for c in REGISTRY if c.level == "owner"}   # only the owner (e.g. making admins)
+
+
+def _allowed(level, role):
+    return role == "owner" or (level == "all" and role in ("member", "admin")) \
+        or (level == "staff" and role in STAFF)
+
+
+def commands_for(role):
+    """[(name, description)] for Telegram's menu and /help, for someone with this role."""
+    if role == "stranger":
+        return [("start", "Get your chat ID so the owner can add you")]
+    return [(c.name, c.desc) for c in REGISTRY if not c.hidden and _allowed(c.level, role)]
 USAGE_PAUSE = "Use /pause, /pause 2h, /pause 30m or /pause until 06:00."
 USAGE_SCHEDULE = ("Set watch hours like /schedule 22:00-06:00 (HH:MM-HH:MM, overnight is fine), "
                   "or /schedule always for 24 hours. For one camera: /schedule car 00:00-06:00, "
                   "/schedule car always, /schedule car default.")
-
-COMMANDS = [
-    ("menu", "Show the menu"), ("status", "What's happening now"),
-    ("pause", "Pause watching (e.g. /pause 2h)"), ("resume", "Resume watching"),
-    ("schedule", "Set watch hours"), ("cameras", "List cameras"),
-    ("zone", "Redraw a camera's zone"), ("scan", "Look for new cameras"),
-    ("members", "Who gets alerts"), ("reporttime", "Set daily report time"),
-    ("help", "How to use me"),
-]
-
 
 class Controller:
     def __init__(self, tg, store, owner_id, clock, services=None, background=None):
@@ -53,7 +94,8 @@ class Controller:
             return self._stranger(cid)
         text = (u.get("text") or "").strip()
         row = self.store.member(cid) if role != "owner" else None
-        name = (row and row["nickname"]) or u.get("name") or "Someone"     # nickname beats Telegram name
+        nick = self.store.get_setting("owner_nick") if role == "owner" else (row and row["nickname"])
+        name = nick or u.get("name") or "Someone"                           # nickname beats Telegram name
         if self._flow(cid, u):
             return
         cmd, args = self._parse(text)
@@ -94,21 +136,33 @@ class Controller:
         self.cmd_menu(cid, name, args, role)
 
     def cmd_menu(self, cid, name, args, role):
-        rows = [[("Status", "status"), ("Pause 1h", "pause 1h"), ("Resume", "resume")],
-                [("Cameras", "cameras"), ("Help", "help")]]
-        if role in STAFF:
-            rows += [[("Watch hours", "schedule"), ("Scan for cameras", "scan")],
-                     [("Members", "members"), ("Report time", "reporttime")]]
-        self.tg.send(cid, "What would you like to do?", rows)
+        buttons = [(c.label, c.press) for c in REGISTRY if c.label and _allowed(c.level, role)]
+        rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+        self.tg.send(cid, "What would you like to do? Buttons for things that need more detail "
+                          "(like adding a member) show you how to use them.", rows)
 
     def cmd_help(self, cid, name, args, role):
-        lines = [f"/{c} - {d}" for c, d in COMMANDS]
-        extra = ("\nOwner and admins: /allow <id> <nickname>, /removemember <id or nickname>, "
-                 "/rename <id or nickname> <new nickname>, /dwell <camera> <seconds>, /removecam <camera>."
-                 + ("\nOwner only: /admin <id or nickname> [nickname], /removeadmin <id or nickname>."
-                    if role == "owner" else ""))
+        lines = [f"/{n} - {d}" for n, d in commands_for(role)]
         self.tg.send(cid, "I watch your cameras and alert you when a person is in a watched area.\n\n"
-                          + "\n".join(lines) + (extra if role in STAFF else ""))
+                          + "\n".join(lines))
+
+    # Telegram's own menu button (the list that appears next to the text box) ---------
+    def refresh_menus(self):
+        """Set Telegram's command menu for everyone: a short default for people not yet approved,
+        and a full per-role list for the owner, admins and members."""
+        try:
+            self.tg.set_commands(commands_for("stranger"))
+            self.tg.set_commands(commands_for("owner"), chat_id=self.owner)
+            for r in self.store.member_rows():
+                self._menu_for(r["chat_id"])
+        except Exception:
+            log.exception("could not update Telegram's menu")
+
+    def _menu_for(self, chat_id):
+        try:
+            self.tg.set_commands(commands_for(self._role(str(chat_id))), chat_id=chat_id)
+        except Exception:
+            log.exception("could not update Telegram's menu for one person")
 
     def cmd_status(self, cid, name, args, role):
         n = len(self.store.events_since(self.clock().timestamp() - 86400))
@@ -378,17 +432,36 @@ class Controller:
         self.tg.send(cid, f"The daily report will now go out at {m // 60:02d}:{m % 60:02d} (India time).")
 
     # members ---------------------------------------------------------------
-    def _nick_error(self, nick, except_id=None):
-        """None if `nick` is a usable, unique nickname, else what's wrong with it."""
+    def _owner_nick(self):
+        return (self.store.get_setting("owner_nick") or "").lower()
+
+    def _is_owner_ref(self, ref):
+        ref = ref.lower()
+        return ref == self.owner or (bool(self._owner_nick()) and ref == self._owner_nick())
+
+    def _nick_error(self, nick, except_id=None, for_owner=False):
+        """None if `nick` is a usable, unique nickname (the owner's counts too), else what's wrong with it."""
         if not re.fullmatch(r"[a-z0-9_-]{1,20}", nick):
             return "Nicknames use lowercase letters, numbers, - or _, up to 20 characters (for example: mom)."
         if nick.isdigit():
             return "A nickname can't be only numbers: it could be mistaken for a chat ID."
         if nick in RESERVED_NICKS:
             return f"'{nick}' is reserved. Pick another nickname."
-        if self.store.nickname_taken(nick, except_id):
+        if self.store.nickname_taken(nick, except_id) or (not for_owner and nick == self._owner_nick()):
             return f"There's already someone called {nick}. Nicknames must be unique."
         return None
+
+    def cmd_myname(self, cid, name, args, role):
+        nick = " ".join(args).lower()
+        if not nick:
+            return self.tg.send(cid, "Use /myname followed by a nickname, for example /myname shivam. "
+                                     + (f"Right now I call you {self._owner_nick()}." if self._owner_nick()
+                                        else "Right now I use your Telegram name."))
+        err = self._nick_error(nick, for_owner=True)
+        if err:
+            return self.tg.send(cid, err)
+        self.store.set_setting("owner_nick", nick)
+        self.tg.send(cid, f"Got it, I'll call you {nick}.")
 
     @staticmethod
     def _label(row):
@@ -414,6 +487,7 @@ class Controller:
         if err:
             return self.tg.send(cid, err)
         self.store.add_member(target, nick)
+        self._menu_for(target)
         self.tg.send(target, f"You've been added as {nick}. You'll now get alerts. Send /menu to see what you can do.")
         self.tg.send(cid, f"Added {nick} ({target}). I've told them.")
 
@@ -423,7 +497,7 @@ class Controller:
         if not ref:
             self.tg.send(cid, f"Use /{action} followed by their chat ID or nickname. See /members.")
             return None
-        if ref == self.owner:
+        if self._is_owner_ref(ref):
             self.tg.send(cid, "That's the owner and can't be changed here.")
             return None
         row = self.store.member(ref)
@@ -439,6 +513,10 @@ class Controller:
         row = self._target(cid, role, args, "removemember")
         if row:
             self.store.remove_member(row["chat_id"])
+            try:
+                self.tg.clear_commands(row["chat_id"])           # back to the default menu
+            except Exception:
+                log.exception("could not reset Telegram's menu")
             self.tg.send(cid, f"Removed {self._label(row)}. They no longer get alerts.")
 
     def cmd_rename(self, cid, name, args, role):
@@ -456,7 +534,8 @@ class Controller:
         rows = self.store.member_rows()
         lines = [f"- {r['nickname'] or 'no nickname'} ({r['chat_id']})" + (" - admin" if r["admin"] else "")
                  for r in rows]
-        self.tg.send(cid, f"Owner: {self.owner}\n" + ("\n".join(lines) if lines else "No other members yet.")
+        owner = f"{self._owner_nick()} ({self.owner})" if self._owner_nick() else self.owner
+        self.tg.send(cid, f"Owner: {owner}\n" + ("\n".join(lines) if lines else "No other members yet.")
                      + "\n\nAdd: /allow <id> <nickname>. Remove: /removemember <id or nickname>. "
                        "Rename: /rename <id or nickname> <new nickname>.")
 
@@ -466,7 +545,7 @@ class Controller:
         if not ref:
             return self.tg.send(cid, "Use /admin <chat id or nickname>. For someone not added yet, "
                                      "give a nickname too: /admin 123456789 dad.")
-        if ref == self.owner:
+        if self._is_owner_ref(ref):
             return self.tg.send(cid, "That's the owner, who already has full access.")
         row = self.store.member(ref)
         if row is None:
@@ -486,6 +565,7 @@ class Controller:
             return self.tg.send(cid, f"{self._label(row)} is already an admin.")
         else:
             self.store.set_admin(row["chat_id"], True)
+        self._menu_for(row["chat_id"])
         self.tg.send(row["chat_id"], "You're now an admin. You can change settings, add people and manage "
                                      "cameras. Send /help to see everything.")
         self.tg.send(cid, f"{self._label(row)} is now an admin.")
@@ -495,6 +575,7 @@ class Controller:
         if row is None or not row["admin"]:
             return self.tg.send(cid, "That person isn't an admin. See /members.")
         self.store.set_admin(row["chat_id"], False)
+        self._menu_for(row["chat_id"])
         self.tg.send(row["chat_id"], "You're no longer an admin, but you still get alerts.")
         self.tg.send(cid, f"{self._label(row)} is no longer an admin. They stay a member; "
                           "use /removemember to remove them completely.")

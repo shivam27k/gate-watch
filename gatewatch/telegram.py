@@ -67,9 +67,16 @@ class Telegram:
     def answer_callback(self, callback_id):
         self._post("answerCallbackQuery", data={"callback_query_id": callback_id})
 
-    def set_commands(self, commands):
-        self._post("setMyCommands", data={"commands": json.dumps(
-            [{"command": c, "description": d} for c, d in commands])})
+    def set_commands(self, commands, chat_id=None):
+        """Telegram's menu button. With chat_id, only that chat sees this list; otherwise it's the default."""
+        data = {"commands": json.dumps([{"command": c, "description": d} for c, d in commands])}
+        if chat_id is not None:
+            data["scope"] = json.dumps({"type": "chat", "chat_id": int(chat_id)})
+        self._post("setMyCommands", data=data)
+
+    def clear_commands(self, chat_id):
+        """Remove a chat's own menu so it falls back to the default one."""
+        self._post("deleteMyCommands", data={"scope": json.dumps({"type": "chat", "chat_id": int(chat_id)})})
 
     # --- receiving ---------------------------------------------------------
     def poll_updates(self):

@@ -13,6 +13,13 @@ class FakeTG:
     def __init__(self):
         self.sent, self.broadcasts, self.callbacks, self.photos = [], [], [], []
         self.files = {}
+        self.menus = {}     # chat id (None = everyone else) -> command names shown in Telegram's menu
+
+    def set_commands(self, commands, chat_id=None):
+        self.menus[None if chat_id is None else str(chat_id)] = [c for c, _ in commands]
+
+    def clear_commands(self, chat_id):
+        self.menus.pop(str(chat_id), None)
 
     def send(self, chat_id, text, buttons=None):
         self.sent.append((str(chat_id), text, buttons))
@@ -146,6 +153,117 @@ def test_stranger_name_is_offered_as_a_hint(env):
     ctl.handle({"chat_id": "9", "name": "Bob", "text": "hi", "photo_file_id": None, "callback_id": None})
     say(ctl, OWNER, "allow 9")
     assert "Bob" in tg.to(OWNER)[-1]
+
+
+# --- the command registry keeps menus, buttons and /help in sync ----------------
+import re as _re
+
+from gatewatch.control import REGISTRY, commands_for
+
+
+def test_every_handler_is_registered_and_every_entry_has_a_handler():
+    handlers = {n[4:] for n in dir(Controller) if n.startswith("cmd_")}
+    assert handlers == {c.name for c in REGISTRY}, "add new commands to REGISTRY (and vice versa)"
+
+
+def test_registry_entries_are_valid_for_telegram():
+    names = [c.name for c in REGISTRY]
+    assert len(names) == len(set(names))
+    for c in REGISTRY:
+        assert _re.fullmatch(r"[a-z0-9_]{1,32}", c.name) and 0 < len(c.desc) <= 256
+        assert c.level in ("all", "staff", "owner")
+
+
+def test_help_follows_the_registry_per_role(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "help")
+    owner_help = "\n" + tg.to(OWNER)[-1]
+    say(ctl, MEMBER, "help")
+    member_help = "\n" + tg.to(MEMBER)[-1]
+    for name, _desc in commands_for("owner"):
+        assert f"\n/{name} " in owner_help                      # one line per command
+    assert "\n/status " in member_help
+    assert "\n/allow " not in member_help and "\n/admin " not in member_help
+    assert "\n/myname " in owner_help and "\n/myname " not in member_help
+
+
+def test_menu_buttons_follow_the_registry_per_role(env):
+    ctl, tg, store, _ = env
+    store.add_member("7", "dad", admin=True)
+
+    def labels(who):
+        say(ctl, who, "menu")
+        return [b[0] for row in tg.sent[-1][2] for b in row]
+    owner, admin, member = labels(OWNER), labels("7"), labels(MEMBER)
+    want = lambda lvl: sorted(c.label for c in REGISTRY if c.label and c.level in lvl)
+    assert sorted(owner) == want(("all", "staff", "owner"))
+    assert sorted(admin) == want(("all", "staff"))
+    assert sorted(member) == want(("all",))
+
+
+def test_every_menu_button_works_even_without_arguments(env):
+    ctl, tg, store, _ = env
+    for c in REGISTRY:
+        if not c.label:
+            continue
+        before = len(tg.sent) + len(tg.photos) + len(tg.broadcasts)
+        say(ctl, OWNER, c.press)
+        assert len(tg.sent) + len(tg.photos) + len(tg.broadcasts) > before, f"{c.press} did nothing"
+        ctl.flows.clear()
+        store.set_paused_until(None)
+
+
+def test_telegram_menus_are_per_role_and_follow_membership_changes(env):
+    ctl, tg, store, _ = env
+    ctl.refresh_menus()
+    assert tg.menus[None] == ["start"]                                   # people not yet approved
+    assert tg.menus[OWNER] == [n for n, _ in commands_for("owner")] and "admin" in tg.menus[OWNER]
+    assert tg.menus[MEMBER] == [n for n, _ in commands_for("member")]
+    assert "status" in tg.menus[MEMBER] and "allow" not in tg.menus[MEMBER]
+    say(ctl, OWNER, "allow 5 mom")
+    assert tg.menus["5"] == [n for n, _ in commands_for("member")]
+    say(ctl, OWNER, "admin mom")
+    assert "allow" in tg.menus["5"] and "admin" not in tg.menus["5"]
+    say(ctl, OWNER, "removeadmin mom")
+    assert "allow" not in tg.menus["5"]
+    say(ctl, OWNER, "removemember mom")
+    assert "5" not in tg.menus                                           # back to the default menu
+
+
+# --- the owner's own nickname --------------------------------------------------
+def test_owner_sets_own_nickname_used_in_messages(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "myname Shivam")
+    assert store.get_setting("owner_nick") == "shivam" and "shivam" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "pause 1h")
+    assert "Paused by shivam" in tg.broadcasts[-1]
+    say(ctl, OWNER, "members")
+    assert "shivam" in tg.to(OWNER)[-1].lower().split("\n")[0]       # first line names the owner
+
+
+def test_owner_nickname_is_validated_and_unique(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "allow 5 mom")
+    say(ctl, OWNER, "myname mom")                                    # taken by a member
+    assert store.get_setting("owner_nick") is None and "already" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "myname my boss")
+    assert store.get_setting("owner_nick") is None
+    say(ctl, OWNER, "myname shivam")
+    say(ctl, OWNER, "allow 6 shivam")                                # now taken by the owner
+    assert not store.is_member("6") and "already" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "removemember shivam")
+    assert "owner" in tg.to(OWNER)[-1].lower()
+    say(ctl, OWNER, "admin shivam")
+    assert "owner" in tg.to(OWNER)[-1].lower() and not store.is_admin("1")
+
+
+def test_only_the_owner_can_set_the_owner_nickname(env):
+    ctl, tg, store, _ = env
+    say(ctl, OWNER, "admin 7 dad")
+    for who in (MEMBER, "7"):
+        say(ctl, who, "myname boss")
+        assert "owner" in tg.to(who)[-1].lower()
+    assert store.get_setting("owner_nick") is None
 
 
 # --- admins ------------------------------------------------------------------
