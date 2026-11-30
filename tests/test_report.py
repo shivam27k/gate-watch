@@ -25,3 +25,9 @@ def test_report_due_rules():
     assert not report_due(at(13, 0), "2026-11-23")
     assert report_due(at(12, 0, 24), "2026-11-23")
     assert report_due(at(14, 0), None)  # restarted after noon, not yet sent today
+
+
+def test_report_due_custom_time():
+    assert not report_due(at(18, 29), None, hour=18, minute=30)
+    assert report_due(at(18, 30), None, hour=18, minute=30)
+    assert not report_due(at(19, 0), "2026-11-23", hour=18, minute=30)

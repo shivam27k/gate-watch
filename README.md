@@ -17,11 +17,12 @@ A small self-hosted watcher for IP cameras. It reads your camera's RTSP stream, 
 | Dwell rule | Optional `dwell_s`: only alert if the person *stays* that many seconds (good for a car: ignore passers-by, catch someone lingering) |
 | Snapshot | The alert photo has the zone and the detected person outlined |
 | Cooldown | One alert per camera per 2 minutes, so one visitor is not 30 messages |
-| Daily report | 12:00 India time (IST), covering the previous 24 hours: "nothing detected" or a list of detections by camera |
+| Daily report | 12:00 India time (IST) by default, covering the previous 24 hours: "nothing detected" or a list of detections by camera, plus whether watching is paused or limited to certain hours. Change it with `/reporttime` |
 | Camera down | A message if a camera sends no video for 5 minutes, and another when it's back |
-| Commands | `arm`, `disarm`, `status` (any approved person); `allow <id>`, `remove <id>`, `members` (owner only) |
+| Streams | Tries the camera's lighter streams first and falls back to the main stream if they stop answering |
+| Control from Telegram | Menu, pause/resume, watch hours, add family, redraw zones, scan for and add cameras: see [Controlling it from Telegram](#controlling-it-from-telegram) |
 
-Change the report time or timezone in `gatewatch/report.py` (`REPORT_HOUR`, `IST`).
+All times are India time (a fixed UTC+5:30 offset). To use another timezone, change `IST` in `gatewatch/schedule.py` and `gatewatch/report.py`.
 
 ## How it works
 
@@ -113,6 +114,10 @@ The zone is what keeps the alerts useful. A tight zone around exactly the area y
 
 **The one rule: draw the floor, not the person.** The program checks the person's *feet*, so draw the patch of ground where a person would stand: in front of the car door, across the gateway, on the doorstep. A zone drawn at head height in the picture will miss people or trigger from behind it.
 
+### Easiest: draw it in Telegram
+
+Once the bot is running, use `/zone <camera>` and draw a red outline on the picture it sends (see [Redrawing a zone from Telegram](#redrawing-a-zone-from-telegram)). The two options below are for the first setup, before the bot is running.
+
 ### Using the zone picker (no install)
 
 1. Open [`tools/zone-picker.html`](tools/zone-picker.html) in any web browser (double-click the file).
@@ -143,17 +148,52 @@ Zone points are fractions of the picture (0 to 1, left to right and top to botto
 - **A person standing at the very edge** may flicker in and out; the 3-frame rule absorbs most of this. Move the edge outward if it bothers you.
 - **Look at your alert snapshots.** They show the zone and the detected person, so you can see exactly why it fired and adjust.
 
-After editing `data/cameras.json`, restart: `docker compose restart`.
+`data/cameras.json` only seeds the first start. If you edit it later, delete `data/gatewatch.db` first (this also clears history, members and report state), or change settings from Telegram instead.
 
-## Family access
+## Controlling it from Telegram
 
-The bot is not open to everyone: it sends photos from your home. To add a family member:
+Send `/menu` to your bot for buttons, or type the commands. Anyone approved can use the first group; the second group is for the owner (the chat id in `.env`) only.
 
-1. They open your bot in Telegram and send any message. They get "Not authorized yet".
-2. You get "*Name* (id) wants access. Reply `allow <id>` to approve."
-3. You reply `allow 123456789`. They now get every alert and can use `arm`, `disarm` and `status`.
+| Anyone approved | |
+|---|---|
+| `/status` | what's watching, pause state, hours, detections in the last 24 h |
+| `/pause`, `/pause 2h`, `/pause 30m`, `/pause until 06:00` | stop alerts for a while (or until resumed); everyone is told who paused |
+| `/resume` | start watching again |
+| `/cameras` | list cameras and their settings |
 
-Only the owner (the chat id in `.env`) can `allow` / `remove` people. `members` lists everyone.
+| Owner only | |
+|---|---|
+| `/schedule 22:00-06:00` | only watch between those hours (overnight is fine) |
+| `/schedule always` | watch 24 hours |
+| `/schedule car 00:00-06:00`, `/schedule car always`, `/schedule car default` | hours for one camera (`default` = follow the main hours) |
+| `/dwell car 5` | alert only after a person has stayed in the zone N seconds (0 = immediately) |
+| `/reporttime 18:30` | when the daily report goes out |
+| `/zone car` | redraw a camera's zone (see below) |
+| `/scan` | look for new cameras and add them (see below) |
+| `/removecam car` | stop watching a camera (asks you to confirm) |
+| `/allow <id>`, `/removemember <id>`, `/members` | who gets alerts |
+
+### Adding family
+
+The bot is not open to everyone: it sends photos from your home. Someone who messages the bot gets a reply with **their own chat ID** and a request to share it with you. You are not notified, so strangers can't spam you. To approve them, send `/allow 123456789`. They get every alert and can use the "anyone approved" commands. Only the owner can approve or remove people.
+
+### Redrawing a zone from Telegram
+
+1. Send `/zone car`. The bot replies with a current picture from that camera.
+2. Open the picture in Telegram, use the pencil (draw) tool, draw a **closed red line around the area** (the floor where people would stand), and send it back. Don't crop it.
+3. The bot reads your red outline, sends back a preview with the zone shaded yellow, and asks you to confirm. Tap the green button and the new zone is live immediately.
+
+If the line isn't closed, is too thin, or the picture was cropped, the bot tells you and keeps the old zone.
+
+### Adding a new camera
+
+Send `/scan`. The bot checks every channel on your NVR and every other device on your network that serves video, using the same login as your NVR. For each camera it hasn't seen before it sends a snapshot with an **Add this camera** button. Tap it, then: give the camera a name, draw its zone (as above), and choose when it should alert (immediately, or after 5 or 10 seconds). It starts watching straight away.
+
+Limits: a standalone camera not on the NVR is found only if it uses the same URL scheme and login as the NVR (Dahua/CP Plus). Other cameras need their RTSP URL in the config (see [Other cameras](#other-cameras)).
+
+### Where settings live
+
+`cameras.json` is read **once**, the first time the program starts, to create the cameras. After that the settings (zones, stay times, hours, members) live in the database in `data/gatewatch.db` and you change them from Telegram.
 
 ## Other cameras
 

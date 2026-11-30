@@ -54,6 +54,29 @@ class Trigger:
         return True
 
 
+class Rotator:
+    """Cycles through alternative stream URLs when the current one keeps failing."""
+
+    def __init__(self, urls, fails_before_switch=2):
+        self.urls = list(urls)
+        self.n = fails_before_switch
+        self._i = 0
+        self._fails = 0
+
+    @property
+    def current(self):
+        return self.urls[self._i]
+
+    def report(self, ok):
+        if ok:
+            self._fails = 0
+            return
+        self._fails += 1
+        if self._fails >= self.n and len(self.urls) > 1:
+            self._i = (self._i + 1) % len(self.urls)
+            self._fails = 0
+
+
 def rtsp_url(host, user, password, channel, subtype=1):
     return (
         f"rtsp://{quote(user, safe='')}:{quote(password, safe='')}@{host}:554"

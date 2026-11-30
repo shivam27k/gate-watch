@@ -16,6 +16,6 @@ def build_report(events, now):
     return f"Daily report: {n} {word} in the last 24 hours (IST).\n" + "\n".join(lines)
 
 
-def report_due(now, last_sent):
+def report_due(now, last_sent, hour=REPORT_HOUR, minute=0):
     now = now.astimezone(IST)
-    return now.hour >= REPORT_HOUR and last_sent != now.strftime("%Y-%m-%d")
+    return (now.hour, now.minute) >= (hour, minute) and last_sent != now.strftime("%Y-%m-%d")

@@ -47,6 +47,16 @@ def test_dwell_resets_after_long_gap():
     assert not any(t.update(True, 7 + i * 0.5) for i in range(8))  # restarts: <5 s again
 
 
+def test_rotator_switches_after_repeated_failures_and_resets_on_success():
+    from gatewatch.logic import Rotator
+    r = Rotator(["sub", "main"], fails_before_switch=2)
+    assert r.current == "sub"
+    r.report(False); assert r.current == "sub"
+    r.report(True); r.report(False); assert r.current == "sub"   # success reset the count
+    r.report(False); assert r.current == "main"
+    r.report(False); r.report(False); assert r.current == "sub"  # wraps round
+
+
 def test_rtsp_url_encodes_password():
     u = rtsp_url("h", "admin", "p@ss+word", 2)
     assert "p%40ss%2Bword" in u and u.endswith("channel=2&subtype=1")
