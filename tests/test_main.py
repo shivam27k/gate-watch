@@ -186,3 +186,125 @@ def test_daily_report_uses_custom_time_and_states_pause(tmp_path):
     assert tg.texts == []
     daily_report_tick(tg, store, datetime(2026, 12, 1, 18, 30, tzinfo=IST))
     assert len(tg.texts) == 1 and "Paused" in tg.texts[0]
+
+
+# ---- camera moved / covered -------------------------------------------------
+
+HALF = [(0.0, 0.0), (0.3, 0.0), (0.3, 1.0), (0.0, 1.0)]   # a zone that misses the person at x=50
+
+
+class FakeGuard:
+    """Plays back a script: per frame, (events, state, zone-to-use)."""
+
+    def __init__(self, script):
+        self.script, self.state, self.pending, self._zone = list(script), "same", None, "home"
+
+    def check(self, frame, ts, home_zone):
+        events, self.state, self._zone = self.script.pop(0) if self.script else ([], self.state, self._zone)
+        return events
+
+    def zone(self, home_zone):
+        return home_zone if self._zone == "home" else self._zone
+
+
+def go_guard(tmp_path, frames, script, store=None, mode="on", owner=None):
+    store = store or setup(tmp_path)
+    if mode is not None:
+        store.set_setting("tamper", mode)
+    tg, views = FakeTG(), []
+    watch(FakeStream(frames), FakeDet(), tg, store, lambda: store.camera("gate"), make_clock(),
+          lambda *a: None, name="gate", max_iters=len(frames), sleep=lambda s: None,
+          guard=FakeGuard(script), save_view=lambda f, z, p: views.append(z),
+          owner_photo=(lambda path, caption: owner.append(caption)) if owner is not None else None)
+    return tg, views
+
+
+def test_moved_camera_is_reported_with_its_new_zone(tmp_path):
+    tg, views = go_guard(tmp_path, [NONE, NONE],
+                         [([], "same", "home"), ([{"kind": "moved", "zone": HALF}], "shifted", HALF)])
+    assert len(tg.photos) == 1 and "has been moved" in tg.photos[0] and "/zone gate" in tg.photos[0]
+    assert views == [HALF]
+
+
+def test_lost_view_watches_the_whole_picture(tmp_path):
+    store = setup(tmp_path, zone=HALF)               # the person at x=50 is outside this zone...
+    tg, _ = go_guard(tmp_path, [IN] * 4, [([{"kind": "lost", "zone": None}], "lost", None)] + [([], "lost", None)] * 3,
+                     store=store)
+    assert "turned away" in tg.photos[0]
+    assert any("whole picture" in p for p in tg.photos[1:])   # ...but with the view lost, anyone counts
+
+
+def test_shifted_zone_is_used_for_detection(tmp_path):
+    tg, _ = go_guard(tmp_path, [IN] * 4, [([], "shifted", HALF)] * 4)
+    assert not any(p.startswith("Person detected") for p in tg.photos)
+
+
+def test_tamper_alert_ignores_watch_hours_but_not_pause(tmp_path):
+    store = setup(tmp_path)
+    store.set_setting("schedule", "09:00-10:00")      # outside hours at 03:00
+    tg, _ = go_guard(tmp_path, [NONE], [([{"kind": "blind", "zone": None}], "blind", None)], store=store)
+    assert len(tg.photos) == 1 and "black or blank" in tg.photos[0]
+
+    (tmp_path / "p").mkdir()
+    store2 = setup(tmp_path / "p")
+    store2.set_paused_until(-1)
+    tg2, _ = go_guard(tmp_path, [NONE], [([{"kind": "blind", "zone": None}], "blind", None)], store=store2)
+    assert tg2.photos == []
+
+
+def test_restored_is_only_said_after_a_warning(tmp_path):
+    tg, _ = go_guard(tmp_path, [NONE], [([{"kind": "restored", "zone": SQUARE}], "same", "home")])
+    assert tg.photos == []
+    tg, _ = go_guard(tmp_path, [NONE, NONE], [([{"kind": "moved", "zone": HALF}], "shifted", HALF),
+                                              ([{"kind": "restored", "zone": SQUARE}], "same", "home")])
+    assert [("moved" in p, "back to its usual view" in p) for p in tg.photos] == [(True, False), (False, True)]
+
+
+def test_moved_while_paused_is_told_once_after_resume(tmp_path):
+    store = setup(tmp_path)
+    store.set_setting("tamper", "on")
+    store.set_paused_until(-1)
+    guard = FakeGuard([([{"kind": "moved", "zone": HALF}], "shifted", HALF), ([], "shifted", HALF),
+                       ([], "shifted", HALF), ([], "shifted", HALF)])
+    tg = FakeTG()
+    frames = FakeStream([NONE] * 4)
+
+    def provider(i=[0]):
+        i[0] += 1
+        if i[0] == 3:
+            store.set_paused_until(None)
+        return store.camera("gate")
+    watch(frames, FakeDet(), tg, store, provider, make_clock(), lambda *a: None, name="gate", max_iters=4,
+          sleep=lambda s: None, guard=guard, save_view=lambda *a: None)
+    assert len(tg.photos) == 1 and "has been moved" in tg.photos[0]
+
+
+def test_test_mode_tells_only_the_owner_and_changes_nothing(tmp_path):
+    owner = []
+    store = setup(tmp_path, zone=HALF)                 # person at x=50 is outside the drawn zone
+    lost = [([{"kind": "lost", "zone": None}], "lost", None)] + [([], "lost", None)] * 3
+    tg, _ = go_guard(tmp_path, [IN] * 4, lost, store=store, mode=None, owner=owner)   # default = test
+    assert tg.photos == []                             # nobody else hears, no whole-picture alerts
+    assert len(owner) == 1 and "Test mode" in owner[0] and "turned away" in owner[0]
+
+
+def test_switching_on_after_test_tells_everyone_once(tmp_path):
+    store = setup(tmp_path)
+    store.set_setting("tamper", "test")
+    guard = FakeGuard([([{"kind": "moved", "zone": HALF}], "shifted", HALF)] + [([], "shifted", HALF)] * 3)
+    tg, owner = FakeTG(), []
+
+    def provider(i=[0]):
+        i[0] += 1
+        if i[0] == 3:
+            store.set_setting("tamper", "on")
+        return store.camera("gate")
+    watch(FakeStream([NONE] * 4), FakeDet(), tg, store, provider, make_clock(), lambda *a: None, name="gate",
+          max_iters=4, sleep=lambda s: None, guard=guard, save_view=lambda *a: None,
+          owner_photo=lambda p, c: owner.append(c))
+    assert len(owner) == 1 and len(tg.photos) == 1 and "has been moved" in tg.photos[0]
+
+
+def test_tamper_off_skips_the_check(tmp_path):
+    tg, _ = go_guard(tmp_path, [NONE], [([{"kind": "blind", "zone": None}], "blind", None)], mode="off")
+    assert tg.photos == []

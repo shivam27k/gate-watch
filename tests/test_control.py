@@ -592,3 +592,29 @@ def test_zone_when_camera_unreachable(tmp_path):
     ctl = Controller(tg, store, OWNER, Clock(), services=FakeServices(ok=False))
     say(ctl, OWNER, "zone car")
     assert "picture" in tg.to(OWNER)[-1].lower() and tg.photos == [] and ctl.flows == {}
+
+
+def test_status_and_cameras_flag_a_moved_camera(env):
+    ctl, tg, store, _ = env
+    states = {"car": "shifted", "gate": "same"}
+    ctl.view_state = lambda n: states[n]
+    ctl.handle({"chat_id": OWNER, "text": "/status"})
+    assert "car camera has been moved" in tg.to(OWNER)[-1] and "gate camera" not in tg.to(OWNER)[-1]
+    states["car"] = "blind"
+    ctl.handle({"chat_id": MEMBER, "text": "/cameras"})
+    assert "black or blank" in tg.to(MEMBER)[-1]
+    states["car"] = "same"
+    ctl.handle({"chat_id": OWNER, "text": "/status"})
+    assert "⚠️" not in tg.to(OWNER)[-1]
+
+
+def test_tamper_mode_shown_and_set_by_staff_only(env):
+    ctl, tg, store, _ = env
+    ctl.handle({"chat_id": OWNER, "text": "/tamper"})
+    assert "TEST" in tg.to(OWNER)[-1]                 # starts in test mode
+    ctl.handle({"chat_id": MEMBER, "text": "/tamper on"})
+    assert store.get_setting("tamper", "test") == "test"
+    ctl.handle({"chat_id": OWNER, "text": "/tamper on"})
+    assert store.get_setting("tamper") == "on" and "ON" in tg.to(OWNER)[-1]
+    ctl.handle({"chat_id": OWNER, "text": "/tamper loud"})
+    assert store.get_setting("tamper") == "on" and "Use /tamper" in tg.to(OWNER)[-1]

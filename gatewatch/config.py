@@ -12,6 +12,7 @@ class Config:
     cameras_file: str = "/data/cameras.json"
     db_path: str = "/data/gatewatch.db"
     snapshot_dir: str = "/data/snapshots"
+    views_dir: str = "/data/views"      # each camera's "home" picture, for noticing it being moved
 
     @classmethod
     def from_env(cls):

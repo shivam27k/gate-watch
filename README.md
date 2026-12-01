@@ -19,6 +19,7 @@ A small self-hosted watcher for IP cameras. It reads your camera's RTSP stream, 
 | Cooldown | One alert per camera per 2 minutes, so one visitor is not 30 messages |
 | Daily report | 12:00 India time (IST) by default, covering the previous 24 hours: "nothing detected" or a list of detections by camera, plus whether watching is paused or limited to certain hours. Change it with `/reporttime` |
 | Camera down | A message if a camera sends no video for 5 minutes, and another when it's back |
+| Camera moved or covered | An alert if someone turns a camera away, knocks it or covers it. The zone follows a moved camera, and comes back by itself when the camera is put back: see [Moved or covered cameras](#moved-or-covered-cameras) |
 | Streams | Tries the camera's lighter streams first and falls back to the main stream if they stop answering |
 | Control from Telegram | Menu, pause/resume, watch hours, add family, redraw zones, scan for and add cameras: see [Controlling it from Telegram](#controlling-it-from-telegram) |
 
@@ -168,6 +169,7 @@ Send `/menu` to your bot for buttons, or type the commands. Anyone approved can 
 | `/schedule car 00:00-06:00`, `/schedule car always`, `/schedule car default` | hours for one camera (`default` = follow the main hours) |
 | `/dwell car 5` | alert only after a person has stayed in the zone N seconds (0 = immediately) |
 | `/reporttime 18:30` | when the daily report goes out |
+| `/tamper on`, `/tamper test`, `/tamper off` | alerts when a camera is moved or covered (starts in `test`, see below) |
 | `/zone car` | redraw a camera's zone (see below) |
 | `/scan` | look for new cameras and add them (see below) |
 | `/removecam car` | stop watching a camera (asks you to confirm) |
@@ -206,6 +208,25 @@ If the line isn't closed, is too thin, or the picture was cropped, the bot tells
 Send `/scan`. The bot checks every channel on your NVR and every other device on your network that serves video, using the same login as your NVR. For each camera it hasn't seen before it sends a snapshot with an **Add this camera** button. Tap it, then: give the camera a name, draw its zone (as above), and choose when it should alert (immediately, or after 5 or 10 seconds). It starts watching straight away.
 
 Limits: a standalone camera not on the NVR is found only if it uses the same URL scheme and login as the NVR (Dahua/CP Plus). Other cameras need their RTSP URL in the config (see [Other cameras](#other-cameras)).
+
+### Moved or covered cameras
+
+A burglar's first move is often to turn the camera away. Gate Watch remembers what each camera normally sees (its view when the zone was drawn) and compares every 10 seconds:
+
+| What happened | What you get |
+|---|---|
+| Camera nudged or turned, but still sees most of the same scene | "⚠️ The car camera has been moved", with a picture of the new view and the zone **shifted to match it**. Detection carries on in the right place. |
+| Turned away completely | "⚠️ … moved or turned away". Until it's back, **anyone anywhere in the picture** triggers an alert, since the zone means nothing any more. |
+| Covered, sprayed or blacked out | "⚠️ … picture has gone black or blank". Same whole-picture watching. |
+| Put back where it was | "✅ … back to its usual view. Your zone is restored". **No redrawing needed.** If it's back roughly but not exactly, the zone is shifted to fit. |
+
+A change has to last about 40 seconds before it counts, so a person standing in front of the lens or a truck parking doesn't set it off. Tamper alerts go out even outside watch hours (a camera being moved is suspicious at any time) but not while paused. If a camera is moved while paused, you get one message when watching resumes.
+
+**Day and night:** a camera's night picture looks nothing like its noon picture. Gate Watch follows the light as it changes (light changes slowly, a camera move is sudden) and keeps up to 16 "home" pictures per camera for different times of day, in `data/views/`.
+
+**Test mode first.** It starts in `/tamper test`: only the owner gets a note saying what it *would* have said, and nothing else changes. Leave it like that for a night or two. If it stays quiet (or only speaks up when a camera really moved), send `/tamper on`. `/tamper off` turns it off.
+
+If you re-aim a camera on purpose, redraw its zone with `/zone`. The new view becomes its home.
 
 ### Where settings live
 
@@ -254,12 +275,13 @@ python -m pytest
 
 **Adding a bot command:** write a `cmd_<name>` method on `Controller` in `gatewatch/control.py` and add one row for it to `REGISTRY` in the same file (description, who may use it, button label). The Telegram menu, `/menu` buttons, `/help` and the permission checks are all generated from `REGISTRY`, and a test fails if a command and its row don't match, so the menus can't drift out of date.
 
-The decision logic (zone test, dwell, cooldown, commands, report) is covered by unit tests with fake cameras and a fake Telegram. The RTSP reader, the YOLO model and real Telegram calls are not covered by tests.
+The decision logic (zone test, dwell, cooldown, commands, report, moved-camera states) is covered by unit tests with fake cameras and a fake Telegram. The view matcher in `gatewatch/tamper.py` is tested on synthetic scenes (moved, turned away, covered, the NVR's date stamp that doesn't move with the camera). The RTSP reader, the YOLO model and real Telegram calls are not covered by tests.
 
 ## Limitations
 
 - It detects *a person in a place*, not intent. "Tampering" with a car is approximated by "someone stayed in the zone".
 - Night, rain, heavy shadows and very small or distant people reduce accuracy.
+- Moved-camera detection needs some fixed detail in view (walls, gates, poles). A camera looking at a blank wall or open sky can't tell whether it moved. Right after a restart that followed a long outage, a lighting it has never seen can read as "turned away" until it settles.
 - If the host loses power or Wi-Fi it can't alert you. A missing daily report is your hint.
 
 ## License

@@ -6,12 +6,13 @@ from datetime import datetime
 
 from .logic import Trigger, bottom_center, point_in_polygon
 from .report import IST, build_report, report_due
-from .schedule import camera_window, parse_hhmm, watching
+from .schedule import ALWAYS, camera_window, parse_hhmm, watching
 from .services import Services, stream_urls
 from .summary import global_window, state_summary
 
 log = logging.getLogger("gatewatch")
 STALL_ALERT_S = 300  # tell everyone if a camera gives no frames for this long
+WHOLE_FRAME = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
 
 
 def _safe(fn, *a):
@@ -28,12 +29,31 @@ def _cam_window(cam):
         return None
 
 
+def save_view(frame, zone, path):
+    """Picture for a tamper message: the frame, with the zone in yellow if there is one."""
+    import cv2
+    from .zonemap import draw_zone
+    cv2.imwrite(path, draw_zone(frame, zone) if zone else frame)
+
+
+def _tamper_message(name, kind):
+    from .tamper import MESSAGES
+    return MESSAGES[kind].format(cam=name)
+
+
 def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name="camera",
-          snapshot_dir="snapshots", max_iters=None, sleep=time.sleep):
+          snapshot_dir="snapshots", max_iters=None, sleep=time.sleep, guard=None, save_view=save_view,
+          owner_photo=None):
     """One camera's loop. `cfg_provider()` returns the camera's current settings, or None
     once the camera has been removed (the loop then ends). Settings are re-read every frame,
-    so zone, stay time, hours and pause changes apply immediately."""
+    so zone, stay time, hours and pause changes apply immediately.
+
+    `guard` (a tamper.ViewGuard) notices the camera being moved or covered: it keeps the zone lined
+    up with the view, and while the usual view is lost the whole picture is watched. The `tamper`
+    setting switches it: "on", "test" (only the owner gets notes, via `owner_photo(path, caption)`,
+    and the zone is left alone) or "off"."""
     trigger, trigger_dwell = None, None
+    told = {"all": "same", "owner": "same"}     # camera-view state last reported to everyone / the owner
     last_frame_at = None
     stall_reported = False
     i = 0
@@ -62,6 +82,11 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
             stall_reported = False
             _safe(tg.send_text, f"Camera '{name}' is back.")
 
+        mode = store.get_setting("tamper", "test") if guard is not None else "off"
+        if mode != "off":
+            _guard_tick(guard, frame, ts, now, cam, store, tg, name, snapshot_dir, save_view, told,
+                        owner_photo if mode == "test" else None, mode == "test")
+
         dwell = cam["dwell_s"] or 0
         if trigger is None or dwell != trigger_dwell:
             trigger, trigger_dwell = Trigger(3, 120, dwell_s=dwell, gap_s=2 if dwell else 0), dwell
@@ -78,7 +103,9 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
             sleep(0.5)
             continue
         h, w = frame.shape[:2]
-        zone = [(x * w, y * h) for x, y in cam["zone"]]
+        norm_zone = guard.zone(cam["zone"]) if mode == "on" else cam["zone"]
+        whole = norm_zone is None
+        zone = [(x * w, y * h) for x, y in (WHOLE_FRAME if whole else norm_zone)]
         in_zone = [b for b in boxes if point_in_polygon(bottom_center(b), zone)]
         if trigger.update(bool(in_zone), ts):
             path = os.path.join(snapshot_dir, f"{name}_{int(ts)}.jpg")
@@ -88,8 +115,47 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
                 log.exception("%s: snapshot failed", name)
             store.add_event(ts, path, name)
             _safe(tg.send_photo, path,
-                  f"Person detected at {name} — {now.astimezone(IST).strftime('%H:%M:%S')}")
+                  f"Person detected at {name} — {now.astimezone(IST).strftime('%H:%M:%S')}"
+                  + (" (camera is off its usual view, so I'm watching the whole picture)" if whole else ""))
         sleep(0.5)
+
+
+def _guard_tick(guard, frame, ts, now, cam, store, tg, name, snapshot_dir, save_view, told,
+                owner_photo=None, test=False):
+    """Run the tamper check and report changes. Tamper alerts ignore watch hours (a camera being
+    moved is worth knowing about at any time) but respect pause and a disabled camera.
+    In test mode only the owner hears about it (or nobody, without `owner_photo`)."""
+    try:
+        events = guard.check(frame, ts, cam["zone"])
+    except Exception:
+        log.exception("%s: view check failed", name)
+        return
+    for ev in events:
+        log.warning("%s: camera view %s%s", name, ev["kind"], " (test mode)" if test else "")
+    who = "owner" if test else "all"
+    if not watching(now, store.paused_until(), ALWAYS, ALWAYS, cam["enabled"]):
+        return                              # told later, once watching again
+    if not events and guard.state != told[who] and guard.state != "same" and guard.pending is None:
+        # moved while paused, or alerts just switched on: one catch-up warning
+        z = guard.zone(cam["zone"])
+        events = [{"kind": "moved" if guard.state == "shifted" and z else
+                   ("lost" if guard.state == "shifted" else guard.state), "zone": z}]
+    for ev in events:
+        if ev["kind"] == "restored" and told[who] == "same":
+            continue                        # nobody was told it had moved
+        path = os.path.join(snapshot_dir, f"{name}_view_{int(ts)}.jpg")
+        try:
+            save_view(frame, ev["zone"], path)
+        except Exception:
+            log.exception("%s: view picture failed", name)
+        text = _tamper_message(name, ev["kind"])
+        if not test:
+            _safe(tg.send_photo, path, text)
+        elif owner_photo is not None:
+            _safe(owner_photo, path, "🧪 Test mode, only you see this. Nothing was changed. I would have said:\n\n"
+                  + text + "\n\nIf that's a false alarm, leave test mode on and report it. "
+                  "Once it's been quiet for a night or two, send /tamper on.")
+    told[who] = guard.state
 
 
 def daily_report_tick(tg, store, now):
@@ -110,6 +176,18 @@ class CameraManager:
     def __init__(self, store, tg, detector, cfg, save_snapshot):
         self.store, self.tg, self.detector, self.cfg, self.save_snapshot = store, tg, detector, cfg, save_snapshot
         self.threads = {}
+        self.guards = {}            # camera name -> ViewGuard, for /status
+
+    def _owner_photo(self, path, caption):
+        try:
+            jpg = open(path, "rb").read()
+        except OSError:
+            return self.tg.send(self.cfg.tg_chat_id, caption)
+        self.tg.send_photo_bytes(self.cfg.tg_chat_id, jpg, caption)
+
+    def view_state(self, name):
+        g = self.guards.get(name)
+        return g.state if g else "same"
 
     def sync(self):
         self.threads = {n: t for n, t in self.threads.items() if t.is_alive()}
@@ -124,10 +202,13 @@ class CameraManager:
         cam = self.store.camera(name)
         if cam is None:
             return
+        from .tamper import ViewGuard
         stream = Stream(stream_urls(cam, self.cfg), name=name)
+        guard = self.guards[name] = ViewGuard(name, self.cfg.views_dir)
         try:
             watch(stream, self.detector, self.tg, self.store, lambda: self.store.camera(name),
-                  lambda: datetime.now(IST), self.save_snapshot, name=name, snapshot_dir=self.cfg.snapshot_dir)
+                  lambda: datetime.now(IST), self.save_snapshot, name=name, snapshot_dir=self.cfg.snapshot_dir,
+                  guard=guard, owner_photo=self._owner_photo)
         except Exception:
             log.exception("%s: watcher crashed; will restart", name)
         finally:
@@ -150,10 +231,11 @@ def main():
     if os.path.exists(cfg.cameras_file):
         store.import_cameras_if_empty(json.load(open(cfg.cameras_file)))
     tg = Telegram(cfg.tg_token, lambda: [cfg.tg_chat_id, *store.members()])
-    controller = Controller(tg, store, cfg.tg_chat_id, lambda: datetime.now(IST), services=Services(cfg, store),
-                            background=lambda fn: threading.Thread(target=fn, daemon=True).start())
-    controller.refresh_menus()          # Telegram's menu button, tailored to each person's role
     manager = CameraManager(store, tg, Detector(), cfg, save_snapshot)
+    controller = Controller(tg, store, cfg.tg_chat_id, lambda: datetime.now(IST), services=Services(cfg, store),
+                            background=lambda fn: threading.Thread(target=fn, daemon=True).start(),
+                            view_state=manager.view_state)
+    controller.refresh_menus()          # Telegram's menu button, tailored to each person's role
     manager.sync()
     tg.send_text("Watch started for: " + (", ".join(c["name"] for c in store.cameras()) or "no cameras yet")
                  + ". Send /menu to control me.")

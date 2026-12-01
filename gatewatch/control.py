@@ -15,6 +15,9 @@ log = logging.getLogger("gatewatch")
 STRANGER_REPLY_GAP_S = 600
 
 STAFF = ("owner", "admin")   # roles that may change settings
+VIEW_NOTES = {"shifted": "has been moved (zone shifted to follow it)",
+              "lost": "is off its usual view (watching the whole picture)",
+              "blind": "shows a black or blank picture (covered?)"}
 RESERVED_NICKS = {"owner", "admin", "me", "all"}
 
 # One row per command: this is the single source of truth for Telegram's menu button, the in-chat
@@ -45,6 +48,8 @@ REGISTRY = [
     _c("zone", "Redraw a camera's zone", "staff", "Redraw zone"),
     _c("scan", "Look for new cameras and add them", "staff", "Scan for cameras"),
     _c("dwell", "How long a person must stay before an alert: /dwell car 5", "staff", "Stay time"),
+    _c("tamper", "Alerts when a camera is moved or covered: /tamper on, test or off", "staff",
+       "Moved-camera alerts"),
     _c("removecam", "Stop watching a camera", "staff", "Remove camera"),
     _c("members", "Who gets alerts", "staff", "Members"),
     _c("allow", "Add someone: /allow <chat id> <nickname>", "staff", "Add member"),
@@ -74,8 +79,9 @@ USAGE_SCHEDULE = ("Set watch hours like /schedule 22:00-06:00 (HH:MM-HH:MM, over
                   "/schedule car always, /schedule car default.")
 
 class Controller:
-    def __init__(self, tg, store, owner_id, clock, services=None, background=None):
+    def __init__(self, tg, store, owner_id, clock, services=None, background=None, view_state=None):
         self.tg, self.store, self.owner = tg, store, str(owner_id)
+        self.view_state = view_state or (lambda name: "same")   # camera name -> same/shifted/lost/blind
         self.clock, self.services = clock, services
         self._bg = background or (lambda fn: fn())    # run slow jobs (scans) off the main loop
         self._stranger_last = {}
@@ -166,14 +172,21 @@ class Controller:
 
     def cmd_status(self, cid, name, args, role):
         n = len(self.store.events_since(self.clock().timestamp() - 86400))
-        self.tg.send(cid, state_summary(self.store, self.clock()) + f"\nDetections in the last 24h: {n}.")
+        self.tg.send(cid, state_summary(self.store, self.clock()) + f"\nDetections in the last 24h: {n}."
+                     + self._view_notes())
+
+    def _view_notes(self):
+        """A warning line for each camera that has been moved, turned away or covered."""
+        notes = [f"\n⚠️ The {c['name']} camera {VIEW_NOTES[st]}." for c in self.store.cameras()
+                 if (st := self.view_state(c["name"])) in VIEW_NOTES]
+        return "\n" + "".join(notes) if notes else ""
 
     def cmd_cameras(self, cid, name, args, role):
         buttons = None
         if role in STAFF:
             buttons = [[(f"Redraw {c['name']}", f"zone {c['name']}"), (f"Remove {c['name']}", f"removecam {c['name']}")]
                        for c in self.store.cameras()]
-        self.tg.send(cid, state_summary(self.store, self.clock()), buttons)
+        self.tg.send(cid, state_summary(self.store, self.clock()) + self._view_notes(), buttons)
 
     # cameras: dwell, remove, redraw zone ------------------------------------
     def cmd_dwell(self, cid, name, args, role):
@@ -430,6 +443,26 @@ class Controller:
             return self.tg.send(cid, "Use HH:MM, for example /reporttime 12:00.")
         self.store.set_setting("report_time", f"{m // 60:02d}:{m % 60:02d}")
         self.tg.send(cid, f"The daily report will now go out at {m // 60:02d}:{m % 60:02d} (India time).")
+
+    TAMPER_MODES = {
+        "on": "ON: everyone is alerted if a camera is moved, turned away or covered, and the zone follows "
+              "the camera when it's moved.",
+        "test": "TEST: only the owner gets a note saying what I would have alerted, and nothing is changed. "
+                "Good for a night or two, to check it doesn't cry wolf.",
+        "off": "OFF: I don't check whether cameras have been moved.",
+    }
+
+    def cmd_tamper(self, cid, name, args, role):
+        current = self.store.get_setting("tamper", "test")
+        if not args:
+            return self.tg.send(cid, f"Moved-camera alerts are {self.TAMPER_MODES[current]}\n\n"
+                                     "Change with /tamper on, /tamper test or /tamper off.",
+                                [[("On", "tamper on"), ("Test", "tamper test"), ("Off", "tamper off")]])
+        mode = {"observe": "test", "trial": "test"}.get(args[0], args[0])
+        if mode not in self.TAMPER_MODES:
+            return self.tg.send(cid, "Use /tamper on, /tamper test or /tamper off.")
+        self.store.set_setting("tamper", mode)
+        self.tg.send(cid, f"Moved-camera alerts are now {self.TAMPER_MODES[mode]}")
 
     # members ---------------------------------------------------------------
     def _owner_nick(self):
