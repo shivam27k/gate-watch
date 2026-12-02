@@ -40,15 +40,19 @@ class Stream:
                 ok, frame = cap.read()
                 if not ok:
                     break
-                got = True
-                backoff = 1
+                if not got:             # first picture on this connection
+                    got = True
+                    backoff = 1
+                    if self._rot.report(True):
+                        log.info("%s: using the %s stream", self.name, stream_label(url))
                 with self._lock:
                     self._frame = frame
             cap.release()
+            if got:
+                time.sleep(1)           # it worked and then dropped: just reconnect
+                continue
             was_chosen = self._rot.chosen
-            if got and was_chosen is None:
-                log.info("%s: using the %s stream", self.name, stream_label(url))
-            self._rot.report(got)
+            self._rot.report(False)
             if was_chosen is not None and self._rot.chosen is None:
                 log.warning("%s: the %s stream has stopped; checking which stream the NVR sends now",
                             self.name, stream_label(was_chosen))
@@ -58,7 +62,7 @@ class Stream:
                 self._sleep(RETRY_ALL_S)
                 backoff = 1
                 continue
-            if not got and was_chosen is None:
+            if was_chosen is None:
                 backoff = 1             # still choosing: try the next stream straight away
             time.sleep(backoff)
             backoff = min(backoff * 2, 15)
