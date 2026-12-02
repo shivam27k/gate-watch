@@ -48,13 +48,30 @@ def test_dwell_resets_after_long_gap():
 
 
 def test_rotator_switches_after_repeated_failures_and_resets_on_success():
-    from gatewatch.logic import Rotator
-    r = Rotator(["sub", "main"], fails_before_switch=2)
-    assert r.current == "sub"
-    r.report(False); assert r.current == "sub"
-    r.report(True); r.report(False); assert r.current == "sub"   # success reset the count
-    r.report(False); assert r.current == "main"
-    r.report(False); r.report(False); assert r.current == "sub"  # wraps round
+    from gatewatch.logic import StreamPicker
+    r = StreamPicker(["sd", "hd"], give_up_after=3)
+    assert r.current == "sd" and r.chosen is None
+    r.report(False); assert r.current == "hd" and not r.all_failed     # SD not sent: checked once only
+    assert r.report(True) is True; assert r.chosen == "hd"
+    r.report(False); r.report(False); assert r.current == "hd"          # brief drops: stay on HD
+    r.report(True); r.report(False); r.report(False); assert r.current == "hd"   # success reset the count
+    r.report(False); assert r.chosen is None and r.current == "sd"       # HD gone: look for the other one
+    r.report(True); assert r.chosen == "sd"                              # NVR now sends SD
+
+
+def test_stream_picker_flags_when_nothing_answers():
+    from gatewatch.logic import StreamPicker
+    r = StreamPicker(["sd", "hd"])
+    r.report(False); assert not r.all_failed
+    r.report(False); assert r.all_failed and r.current == "sd"          # whole round failed: wait, then retry
+    r.report(False); assert not r.all_failed
+
+
+def test_stream_label():
+    from gatewatch.logic import stream_label
+    assert stream_label("rtsp://h/cam/realmonitor?channel=1&subtype=0") == "HD"
+    assert stream_label("rtsp://h/cam/realmonitor?channel=1&subtype=1") == "SD"
+    assert stream_label("rtsp://h/stream1") == "its stream"
 
 
 def test_rtsp_url_encodes_password():

@@ -54,27 +54,52 @@ class Trigger:
         return True
 
 
-class Rotator:
-    """Cycles through alternative stream URLs when the current one keeps failing."""
+class StreamPicker:
+    """Picks one stream URL and sticks with it.
 
-    def __init__(self, urls, fails_before_switch=2):
+    Many NVRs send only one stream per camera (HD or SD, never both), so the URLs are tried
+    once each, in order, and the first one that gives pictures is kept: brief drops just
+    reconnect to it. If the chosen stream fails `give_up_after` reconnects in a row (the NVR
+    was switched to the other stream, say), the URLs are checked once more. `all_failed` is
+    set when a whole round found nothing; the caller then waits a few minutes before the next."""
+
+    def __init__(self, urls, give_up_after=3):
         self.urls = list(urls)
-        self.n = fails_before_switch
+        self.n = give_up_after
         self._i = 0
         self._fails = 0
+        self.chosen = None
+        self.all_failed = False
 
     @property
     def current(self):
-        return self.urls[self._i]
+        return self.chosen if self.chosen is not None else self.urls[self._i]
 
     def report(self, ok):
+        """Report whether the last connection to `current` gave pictures. Returns True when
+        a stream has just been chosen."""
+        self.all_failed = False
+        if self.chosen is None:
+            if ok:
+                self.chosen, self._fails = self.urls[self._i], 0
+                return True
+            self._i = (self._i + 1) % len(self.urls)
+            self.all_failed = self._i == 0
+            return False
         if ok:
             self._fails = 0
-            return
+            return False
         self._fails += 1
         if self._fails >= self.n and len(self.urls) > 1:
-            self._i = (self._i + 1) % len(self.urls)
-            self._fails = 0
+            self.chosen, self._i, self._fails = None, 0, 0
+        return False
+
+
+def stream_label(url):
+    """'SD' or 'HD' for an NVR stream URL (subtype 0 is the main, full-resolution stream)."""
+    if "subtype=0" in url:
+        return "HD"
+    return "SD" if "subtype=" in url else "its stream"
 
 
 def rtsp_url(host, user, password, channel, subtype=1):

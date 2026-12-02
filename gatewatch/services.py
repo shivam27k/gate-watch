@@ -9,8 +9,8 @@ log = logging.getLogger("gatewatch")
 MAX_WIDTH = 1280
 
 
-def stream_urls(cam, cfg, order=(1, 2, 0)):
-    """URLs to try for a camera. Default: lighter streams first (low CPU), full-resolution last."""
+def stream_urls(cam, cfg, order=(1, 0)):
+    """URLs to try for a camera: SD (low CPU) first, then HD. NVRs often send only one of them."""
     if cam.get("url"):
         return [cam["url"]]
     host = cam.get("host") or cfg.nvr_host
@@ -44,7 +44,7 @@ class Services:
 
     def _grab(self, cam):
         # a still for drawing on: prefer the sharp main stream, fall back to the lighter ones
-        frame = grab_frame(stream_urls(cam, self.cfg, order=(0, 1, 2)))
+        frame = grab_frame(stream_urls(cam, self.cfg, order=(0, 1)))
         if frame is not None:
             self._size[cam["name"]] = (frame.shape[1], frame.shape[0])
         return frame

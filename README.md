@@ -20,7 +20,7 @@ A small self-hosted watcher for IP cameras. It reads your camera's RTSP stream, 
 | Daily report | 12:00 India time (IST) by default, covering the previous 24 hours: "nothing detected" or a list of detections by camera, plus whether watching is paused or limited to certain hours. Change it with `/reporttime` |
 | Camera down | A message if a camera sends no video for 5 minutes, and another when it's back |
 | Camera moved or covered | An alert if someone turns a camera away, knocks it or covers it. The zone follows a moved camera, and comes back by itself when the camera is put back: see [Moved or covered cameras](#moved-or-covered-cameras) |
-| Streams | Tries the camera's lighter streams first and falls back to the main stream if they stop answering |
+| Streams | Checks once whether the NVR sends a camera in SD or HD and stays on that one (many NVRs send only one). If it stops, it checks the other; if neither answers it retries every 2 minutes and tells you after 5 |
 | Control from Telegram | Menu, pause/resume, watch hours, add family, redraw zones, scan for and add cameras: see [Controlling it from Telegram](#controlling-it-from-telegram) |
 
 All times are India time (a fixed UTC+5:30 offset). To use another timezone, change `IST` in `gatewatch/schedule.py` and `gatewatch/report.py`.

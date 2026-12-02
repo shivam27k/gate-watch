@@ -3,21 +3,23 @@ import os
 import threading
 import time
 
-from .logic import Rotator
+from .logic import StreamPicker, stream_label
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 log = logging.getLogger("gatewatch")
+RETRY_ALL_S = 120  # when no stream answers, wait this long before checking them all again
 
 
 class Stream:
     """Background thread keeps the newest frame; read() returns it once, or None.
 
-    `urls` is tried in order (lighter streams first, main stream last); if the current one
-    keeps failing, the next is used. Failed opens give up after ~8 seconds. close() stops it."""
+    `urls` is checked once, in order (lighter stream first, main stream last); the first one
+    that gives pictures is kept and reconnected to after drops (see StreamPicker). Failed opens
+    give up after ~8 seconds. close() stops it."""
 
     def __init__(self, urls, name="camera"):
         self.name = name
-        self._rot = Rotator([urls] if isinstance(urls, str) else urls)
+        self._rot = StreamPicker([urls] if isinstance(urls, str) else urls)
         self._frame = None
         self._lock = threading.Lock()
         self._stop = False
@@ -29,13 +31,8 @@ class Stream:
     def _loop(self):
         import cv2
         backoff = 1
-        last_url = None
         while not self._stop:
             url = self._rot.current
-            if url != last_url:
-                if last_url is not None:
-                    log.warning("%s: switching to another stream", self.name)
-                last_url = url
             cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000])
             got = False
@@ -48,9 +45,28 @@ class Stream:
                 with self._lock:
                     self._frame = frame
             cap.release()
+            was_chosen = self._rot.chosen
+            if got and was_chosen is None:
+                log.info("%s: using the %s stream", self.name, stream_label(url))
             self._rot.report(got)
+            if was_chosen is not None and self._rot.chosen is None:
+                log.warning("%s: the %s stream has stopped; checking which stream the NVR sends now",
+                            self.name, stream_label(was_chosen))
+            if self._rot.all_failed:
+                log.warning("%s: no stream is answering; trying again in %d minutes",
+                            self.name, RETRY_ALL_S // 60)
+                self._sleep(RETRY_ALL_S)
+                backoff = 1
+                continue
+            if not got and was_chosen is None:
+                backoff = 1             # still choosing: try the next stream straight away
             time.sleep(backoff)
             backoff = min(backoff * 2, 15)
+
+    def _sleep(self, seconds):
+        end = time.time() + seconds
+        while not self._stop and time.time() < end:
+            time.sleep(1)
 
     def read(self):
         with self._lock:
