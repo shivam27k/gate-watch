@@ -274,8 +274,9 @@ def main():
     manager.sync()                      # start watching before anything that needs the internet
     main_beat = [time.monotonic()]
     Watchdog(lambda: {"control loop": (main_beat[0], 600), "outbox": (outbox.beat, 300),
-                      **manager.signs_of_life()}, cfg.heartbeat_url).start()
-    controller.refresh_menus()          # Telegram's menu button, tailored to each person's role
+                      **manager.signs_of_life()}, cfg.heartbeat_url,
+             tell=lambda text: outbox.add([cfg.tg_chat_id], text)).start()
+    threading.Thread(target=_safe, args=(controller.refresh_menus,), daemon=True).start()          # Telegram's menu button, tailored to each person's role
     tg.send_text("Watch started for: " + (", ".join(c["name"] for c in store.cameras()) or "no cameras yet")
                  + ". Send /menu to control me.")
     last_poll = last_alive = 0.0

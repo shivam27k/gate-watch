@@ -102,10 +102,10 @@ def test_deliver_results_and_outage_note(monkeypatch):
 
 
 def test_watchdog_restarts_only_when_stuck():
-    died = []
-    w = Watchdog(lambda: {"a": (100, 180)}, die=lambda: died.append(1))
+    died, told = [], []
+    w = Watchdog(lambda: {"a": (100, 180)}, die=lambda: died.append(1), tell=told.append)
     assert w.check(200) and not died
-    assert not w.check(300) and died
+    assert not told and not w.check(300) and died and "stuck (a)" in told[0]
 
 
 def test_off_notice():

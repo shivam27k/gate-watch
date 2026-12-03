@@ -31,8 +31,8 @@ def outage_notice(start, end):
 class Watchdog:
     """`beats()` gives {part: (last sign of life, seconds allowed)} on the monotonic clock."""
 
-    def __init__(self, beats, ping_url="", die=lambda: os._exit(1)):
-        self.beats, self.ping_url, self.die = beats, ping_url, die
+    def __init__(self, beats, ping_url="", die=lambda: os._exit(1), tell=None):
+        self.beats, self.ping_url, self.die, self.tell = beats, ping_url, die, tell
 
     def stuck(self, now):
         return [n for n, (at, limit) in self.beats().items() if now - at > limit]
@@ -41,6 +41,11 @@ class Watchdog:
         bad = self.stuck(now)
         if bad:
             log.error("stuck: %s; restarting", ", ".join(bad))
+            try:
+                if self.tell:           # saved now, sent after the restart
+                    self.tell(f"🔁 I got stuck ({', '.join(bad)}), so I restarted myself.")
+            except Exception:
+                log.exception("restart note failed")
             self.die()
         return not bad
 
