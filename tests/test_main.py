@@ -308,3 +308,18 @@ def test_switching_on_after_test_tells_everyone_once(tmp_path):
 def test_tamper_off_skips_the_check(tmp_path):
     tg, _ = go_guard(tmp_path, [NONE], [([{"kind": "blind", "zone": None}], "blind", None)], mode="off")
     assert tg.photos == []
+
+
+def test_owner_hears_of_a_lost_picture_after_a_minute_and_of_a_broken_detector(tmp_path):
+    class Broken:
+        def person_boxes(self, frame):
+            raise RuntimeError("no")
+    store = Store(str(tmp_path / "x.db"))
+    cam = {"name": "gate", "dwell_s": 0, "zone": SQUARE, "schedule": None, "enabled": True}
+    owner, beats, tg = [], [], FakeTG()
+    frames = [None] * 130 + [IN] * 130
+    watch(FakeStream(frames), Broken(), tg, store, lambda: cam, make_clock(), lambda *a: None, name="gate",
+          snapshot_dir=str(tmp_path), max_iters=260, sleep=lambda s: None, owner_text=owner.append,
+          beat=lambda: beats.append(1))
+    assert "No picture" in owner[0] and "back" in owner[1] and "keeps failing" in owner[2] and len(owner) == 3
+    assert len(beats) == 260 and tg.texts == []

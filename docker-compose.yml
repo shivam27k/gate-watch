@@ -6,5 +6,5 @@ services:
     env_file: .env
     volumes:
       - ./data:/data
-    cpus: "2"
+    cpus: "5"
     mem_limit: 1500m

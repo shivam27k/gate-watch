@@ -5,6 +5,7 @@ import time
 import requests
 
 log = logging.getLogger("gatewatch")
+OUTAGE_S = 60       # tell the owner about outages at least this long, once they are over
 
 
 def _markup(buttons):
@@ -22,20 +23,52 @@ class Telegram:
         self.base = f"https://api.telegram.org/bot{token}"
         self.recipients = recipients
         self.offset = 0
+        self.outbox = None          # set: alerts are saved and retried until delivered
+        self.last_ok = time.time()
+        self._failed = False
+        self.on_outage = None       # called with (start, end) once a longer outage is over
 
     def _post(self, method, **kw):
         for attempt in range(3):
             try:
                 r = requests.post(f"{self.base}/{method}", timeout=30, **kw)
                 if r.ok:
+                    self._reached()
                     return r.json()
                 log.warning("telegram %s -> HTTP %s", method, r.status_code)
                 if 400 <= r.status_code < 500 and r.status_code != 429:
                     return None            # our mistake (bad chat, bad markup): retrying won't help
             except requests.RequestException as e:
+                self._failed = True
                 log.warning("telegram %s failed: %s", method, type(e).__name__)  # no URL: it holds the token
             time.sleep(2 ** attempt)
         return None
+
+    def _reached(self):
+        now, start, failed = time.time(), self.last_ok, self._failed
+        self.last_ok, self._failed = now, False
+        if failed and now - start >= OUTAGE_S and self.on_outage:
+            try:
+                self.on_outage(start, now)
+            except Exception:
+                log.exception("outage note failed")
+
+    def deliver(self, chat_id, text, jpg=None):
+        """One try at sending. "ok"; "refused" (this chat or message will never work); or "retry"."""
+        method = "sendPhoto" if jpg else "sendMessage"
+        data = {"chat_id": str(chat_id), ("caption" if jpg else "text"): text}
+        kw = {"files": {"photo": ("frame.jpg", jpg, "image/jpeg")}} if jpg else {}
+        try:
+            r = requests.post(f"{self.base}/{method}", timeout=(10, 30), data=data, **kw)
+        except requests.RequestException as e:
+            self._failed = True
+            log.warning("telegram %s failed: %s; will retry", method, type(e).__name__)
+            return "retry"
+        if r.ok:
+            self._reached()
+            return "ok"
+        log.warning("telegram %s -> HTTP %s", method, r.status_code)
+        return "refused" if r.status_code in (400, 403, 413) else "retry"
 
     # --- sending -----------------------------------------------------------
     def send(self, chat_id, text, buttons=None):
@@ -45,6 +78,8 @@ class Telegram:
         return self._post("sendMessage", data=data)
 
     def send_text(self, text):
+        if self.outbox:
+            return self.outbox.add(self.recipients(), text)
         for cid in self.recipients():
             self.send(cid, text)
 
@@ -56,6 +91,8 @@ class Telegram:
 
     def send_photo(self, path, caption):
         """Alert photo to everyone who should get alerts."""
+        if self.outbox:
+            return self.outbox.add(self.recipients(), caption, path)
         try:
             jpg = open(path, "rb").read()
         except OSError:

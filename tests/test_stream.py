@@ -15,10 +15,13 @@ def fake_cv2(working, opened_log):
         def isOpened(self):
             return self.url in working
 
-        def read(self):
+        def grab(self):
             if self.url not in working or self.left == 0:
-                return False, None
+                return False
             self.left -= 1
+            return True
+
+        def retrieve(self):
             return True, "frame"
 
         def release(self):

@@ -11,6 +11,8 @@ from .services import Services, stream_urls
 from .summary import global_window, state_summary
 
 log = logging.getLogger("gatewatch")
+STALL_OWNER_S = 60   # the owner hears first
+DETECTOR_ALERT_S = 60
 STALL_ALERT_S = 300  # tell everyone if a camera gives no frames for this long
 WHOLE_FRAME = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
 
@@ -43,7 +45,7 @@ def _tamper_message(name, kind):
 
 def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name="camera",
           snapshot_dir="snapshots", max_iters=None, sleep=time.sleep, guard=None, save_view=save_view,
-          owner_photo=None):
+          owner_photo=None, owner_text=None, beat=None):
     """One camera's loop. `cfg_provider()` returns the camera's current settings, or None
     once the camera has been removed (the loop then ends). Settings are re-read every frame,
     so zone, stay time, hours and pause changes apply immediately.
@@ -55,10 +57,13 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
     trigger, trigger_dwell = None, None
     told = {"all": "same", "owner": "same"}     # camera-view state last reported to everyone / the owner
     last_frame_at = None
-    stall_reported = False
+    stall_reported = owner_stall = False
+    det_failing_since, det_reported = None, False
     i = 0
     while max_iters is None or i < max_iters:
         i += 1
+        if beat:
+            beat()
         cam = cfg_provider()
         if cam is None:
             return
@@ -72,6 +77,9 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
         if frame is None:
             if last_frame_at is None:
                 last_frame_at = ts
+            if owner_text and ts - last_frame_at >= STALL_OWNER_S and not owner_stall:
+                owner_stall = True
+                _safe(owner_text, f"⚠️ No picture from '{name}' for a minute. Still trying.")
             if ts - last_frame_at >= STALL_ALERT_S and not stall_reported:
                 stall_reported = True
                 _safe(tg.send_text, f"Camera '{name}' has been unreachable for 5 minutes.")
@@ -81,6 +89,9 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
         if stall_reported:
             stall_reported = False
             _safe(tg.send_text, f"Camera '{name}' is back.")
+        elif owner_stall:
+            _safe(owner_text, f"✅ '{name}' is back.")
+        owner_stall = False
 
         mode = store.get_setting("tamper", "test") if guard is not None else "off"
         if mode != "off":
@@ -100,8 +111,16 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
             boxes = detector.person_boxes(frame)
         except Exception:
             log.exception("%s: detector failed", name)
+            if det_failing_since is None:
+                det_failing_since = ts
+            if owner_text and not det_reported and ts - det_failing_since >= DETECTOR_ALERT_S:
+                det_reported = True
+                _safe(owner_text, f"⚠️ Person detection on '{name}' keeps failing. I can't alert for it right now.")
             sleep(0.5)
             continue
+        if det_reported:
+            _safe(owner_text, f"✅ Person detection on '{name}' works again.")
+        det_failing_since, det_reported = None, False
         h, w = frame.shape[:2]
         norm_zone = guard.zone(cam["zone"]) if mode == "on" else cam["zone"]
         whole = norm_zone is None
@@ -113,7 +132,7 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
                 save_snapshot(frame, in_zone, zone, path)
             except Exception:
                 log.exception("%s: snapshot failed", name)
-            store.add_event(ts, path, name)
+            _safe(store.add_event, ts, path, name)
             _safe(tg.send_photo, path,
                   f"Person detected at {name} — {now.astimezone(IST).strftime('%H:%M:%S')}"
                   + (" (camera is off its usual view, so I'm watching the whole picture)" if whole else ""))
@@ -176,14 +195,20 @@ class CameraManager:
     def __init__(self, store, tg, detector, cfg, save_snapshot):
         self.store, self.tg, self.detector, self.cfg, self.save_snapshot = store, tg, detector, cfg, save_snapshot
         self.threads = {}
+        self.beats = {}             # camera name -> last sign of life of its watcher
+        self.streams = {}
         self.guards = {}            # camera name -> ViewGuard, for /status
 
     def _owner_photo(self, path, caption):
-        try:
-            jpg = open(path, "rb").read()
-        except OSError:
-            return self.tg.send(self.cfg.tg_chat_id, caption)
-        self.tg.send_photo_bytes(self.cfg.tg_chat_id, jpg, caption)
+        self.tg.outbox.add([self.cfg.tg_chat_id], caption, path)
+
+    def _owner_text(self, text):
+        self.tg.outbox.add([self.cfg.tg_chat_id], text)
+
+    def signs_of_life(self):
+        out = {f"{n} watcher": (t, 180) for n, t in list(self.beats.items())}
+        out.update({f"{n} stream": (s.beat, 180) for n, s in list(self.streams.items())})
+        return out
 
     def view_state(self, name):
         g = self.guards.get(name)
@@ -203,16 +228,19 @@ class CameraManager:
         if cam is None:
             return
         from .tamper import ViewGuard
-        stream = Stream(stream_urls(cam, self.cfg), name=name)
+        stream = self.streams[name] = Stream(stream_urls(cam, self.cfg), name=name)
         guard = self.guards[name] = ViewGuard(name, self.cfg.views_dir)
         try:
             watch(stream, self.detector, self.tg, self.store, lambda: self.store.camera(name),
                   lambda: datetime.now(IST), self.save_snapshot, name=name, snapshot_dir=self.cfg.snapshot_dir,
-                  guard=guard, owner_photo=self._owner_photo)
+                  guard=guard, owner_photo=self._owner_photo, owner_text=self._owner_text,
+                  beat=lambda: self.beats.__setitem__(name, time.monotonic()))
         except Exception:
             log.exception("%s: watcher crashed; will restart", name)
         finally:
             stream.close()
+            self.beats.pop(name, None)
+            self.streams.pop(name, None)
 
 
 def main():
@@ -220,6 +248,8 @@ def main():
 
     from .config import Config
     from .control import Controller
+    from .health import Watchdog, off_notice, outage_notice
+    from .outbox import Outbox
     from .detector import Detector, save_snapshot
     from .store import Store
     from .telegram import Telegram
@@ -231,17 +261,30 @@ def main():
     if os.path.exists(cfg.cameras_file):
         store.import_cameras_if_empty(json.load(open(cfg.cameras_file)))
     tg = Telegram(cfg.tg_token, lambda: [cfg.tg_chat_id, *store.members()])
+    outbox = tg.outbox = Outbox(cfg.db_path, tg, cfg.tg_chat_id)
+    tg.on_outage = lambda a, b: outbox.add([cfg.tg_chat_id], outage_notice(a, b))
+    outbox.start()
+    note = off_notice(store.get_setting("alive_at"), time.time())
+    if note:
+        outbox.add([cfg.tg_chat_id], note)
     manager = CameraManager(store, tg, Detector(), cfg, save_snapshot)
     controller = Controller(tg, store, cfg.tg_chat_id, lambda: datetime.now(IST), services=Services(cfg, store),
                             background=lambda fn: threading.Thread(target=fn, daemon=True).start(),
                             view_state=manager.view_state)
+    manager.sync()                      # start watching before anything that needs the internet
+    main_beat = [time.monotonic()]
+    Watchdog(lambda: {"control loop": (main_beat[0], 600), "outbox": (outbox.beat, 300),
+                      **manager.signs_of_life()}, cfg.heartbeat_url).start()
     controller.refresh_menus()          # Telegram's menu button, tailored to each person's role
-    manager.sync()
     tg.send_text("Watch started for: " + (", ".join(c["name"] for c in store.cameras()) or "no cameras yet")
                  + ". Send /menu to control me.")
-    last_poll = 0.0
+    last_poll = last_alive = 0.0
     while True:
         now = time.time()
+        main_beat[0] = time.monotonic()
+        if now - last_alive >= 15:
+            last_alive = now
+            _safe(store.set_setting, "alive_at", now)
         if now - last_poll >= 2:
             last_poll = now
             try:
@@ -253,7 +296,7 @@ def main():
                 daily_report_tick(tg, store, datetime.now(IST))
             except Exception:
                 log.exception("control loop failed")
-        manager.sync()
+        _safe(manager.sync)
         time.sleep(0.5)
 
 

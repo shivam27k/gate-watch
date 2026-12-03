@@ -7,7 +7,8 @@ from .logic import StreamPicker, stream_label
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 log = logging.getLogger("gatewatch")
-RETRY_ALL_S = 120  # when no stream answers, wait this long before checking them all again
+FRAME_GAP_S = 0.2
+RETRY_ALL_S = 30  # when no stream answers, wait this long before checking them all again
 
 
 class Stream:
@@ -23,6 +24,7 @@ class Stream:
         self._frame = None
         self._lock = threading.Lock()
         self._stop = False
+        self.beat = time.monotonic()    # last sign of life from the reader thread
         threading.Thread(target=self._loop, daemon=True).start()
 
     def close(self):
@@ -32,14 +34,23 @@ class Stream:
         import cv2
         backoff = 1
         while not self._stop:
+            self.beat = time.monotonic()
             url = self._rot.current
             cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
                 cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000])
-            got = False
+            got, taken = False, 0.0
             while cap.isOpened() and not self._stop:
-                ok, frame = cap.read()
+                # every picture has to be decoded, but only a few a second are worth converting
+                ok = cap.grab()
+                self.beat = now = time.monotonic()
+                if ok and got and now - taken < FRAME_GAP_S:
+                    continue
+                frame = None
+                if ok:
+                    ok, frame = cap.retrieve()
                 if not ok:
                     break
+                taken = now
                 if not got:             # first picture on this connection
                     got = True
                     backoff = 1
@@ -57,8 +68,8 @@ class Stream:
                 log.warning("%s: the %s stream has stopped; checking which stream the NVR sends now",
                             self.name, stream_label(was_chosen))
             if self._rot.all_failed:
-                log.warning("%s: no stream is answering; trying again in %d minutes",
-                            self.name, RETRY_ALL_S // 60)
+                log.warning("%s: no stream is answering; trying again in %d seconds",
+                            self.name, RETRY_ALL_S)
                 self._sleep(RETRY_ALL_S)
                 backoff = 1
                 continue
@@ -70,6 +81,7 @@ class Stream:
     def _sleep(self, seconds):
         end = time.time() + seconds
         while not self._stop and time.time() < end:
+            self.beat = time.monotonic()
             time.sleep(1)
 
     def read(self):
