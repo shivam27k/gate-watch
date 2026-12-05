@@ -45,7 +45,7 @@ def _tamper_message(name, kind):
 
 def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name="camera",
           snapshot_dir="snapshots", max_iters=None, sleep=time.sleep, guard=None, save_view=save_view,
-          owner_photo=None, owner_text=None, beat=None):
+          owner_photo=None, owner_text=None, beat=None, alarm=None):
     """One camera's loop. `cfg_provider()` returns the camera's current settings, or None
     once the camera has been removed (the loop then ends). Settings are re-read every frame,
     so zone, stay time, hours and pause changes apply immediately.
@@ -96,7 +96,7 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
         mode = store.get_setting("tamper", "test") if guard is not None else "off"
         if mode != "off":
             _guard_tick(guard, frame, ts, now, cam, store, tg, name, snapshot_dir, save_view, told,
-                        owner_photo if mode == "test" else None, mode == "test")
+                        owner_photo if mode == "test" else None, mode == "test", alarm=alarm)
 
         dwell = cam["dwell_s"] or 0
         if trigger is None or dwell != trigger_dwell:
@@ -133,14 +133,23 @@ def watch(stream, detector, tg, store, cfg_provider, clock, save_snapshot, name=
             except Exception:
                 log.exception("%s: snapshot failed", name)
             _safe(store.add_event, ts, path, name)
-            _safe(tg.send_photo, path,
-                  f"Person detected at {name} — {now.astimezone(IST).strftime('%H:%M:%S')}"
-                  + (" (camera is off its usual view, so I'm watching the whole picture)" if whole else ""))
+            caption = (f"Person detected at {name} — {now.astimezone(IST).strftime('%H:%M:%S')}"
+                       + (" (camera is off its usual view, so I'm watching the whole picture)" if whole else ""))
+            if alarm is None:
+                _safe(tg.send_photo, path, caption)
+            else:
+                if alarm.auto:
+                    _safe(alarm.start, f"person at {name}", True)
+                _safe(tg.send_photo, path, caption, alarm_buttons(alarm))
         sleep(0.5)
 
 
+def alarm_buttons(alarm):
+    return [[("🔕 Stop alarm", "alarm stop")]] if alarm.ringing else [[("🚨 Sound alarm", "alarm now")]]
+
+
 def _guard_tick(guard, frame, ts, now, cam, store, tg, name, snapshot_dir, save_view, told,
-                owner_photo=None, test=False):
+                owner_photo=None, test=False, alarm=None):
     """Run the tamper check and report changes. Tamper alerts ignore watch hours (a camera being
     moved is worth knowing about at any time) but respect pause and a disabled camera.
     In test mode only the owner hears about it (or nobody, without `owner_photo`)."""
@@ -168,8 +177,11 @@ def _guard_tick(guard, frame, ts, now, cam, store, tg, name, snapshot_dir, save_
         except Exception:
             log.exception("%s: view picture failed", name)
         text = _tamper_message(name, ev["kind"])
+        if not test and alarm is not None and ev["kind"] in ("moved", "lost", "blind") and alarm.auto \
+                and watching(now, store.paused_until(), global_window(store), _cam_window(cam), cam["enabled"]):
+            _safe(alarm.start, f"the {name} camera was moved or covered", True)
         if not test:
-            _safe(tg.send_photo, path, text)
+            _safe(tg.send_photo, path, text, *([alarm_buttons(alarm)] if alarm is not None else []))
         elif owner_photo is not None:
             _safe(owner_photo, path, "🧪 Test mode, only you see this. Nothing was changed. I would have said:\n\n"
                   + text + "\n\nIf that's a false alarm, leave test mode on and report it. "
@@ -192,8 +204,9 @@ def daily_report_tick(tg, store, now):
 class CameraManager:
     """Starts a watcher thread for every camera in the store; threads for removed cameras end themselves."""
 
-    def __init__(self, store, tg, detector, cfg, save_snapshot):
+    def __init__(self, store, tg, detector, cfg, save_snapshot, alarm=None):
         self.store, self.tg, self.detector, self.cfg, self.save_snapshot = store, tg, detector, cfg, save_snapshot
+        self.alarm = alarm
         self.threads = {}
         self.beats = {}             # camera name -> last sign of life of its watcher
         self.streams = {}
@@ -234,7 +247,7 @@ class CameraManager:
             watch(stream, self.detector, self.tg, self.store, lambda: self.store.camera(name),
                   lambda: datetime.now(IST), self.save_snapshot, name=name, snapshot_dir=self.cfg.snapshot_dir,
                   guard=guard, owner_photo=self._owner_photo, owner_text=self._owner_text,
-                  beat=lambda: self.beats.__setitem__(name, time.monotonic()))
+                  beat=lambda: self.beats.__setitem__(name, time.monotonic()), alarm=self.alarm)
         except Exception:
             log.exception("%s: watcher crashed; will restart", name)
         finally:
@@ -247,6 +260,7 @@ def main():
     import json
 
     from .config import Config
+    from .alarm import Alarm, Spotify
     from .control import Controller
     from .health import Watchdog, off_notice, outage_notice
     from .outbox import Outbox
@@ -267,13 +281,17 @@ def main():
     note = off_notice(store.get_setting("alive_at"), time.time())
     if note:
         outbox.add([cfg.tg_chat_id], note)
-    manager = CameraManager(store, tg, Detector(), cfg, save_snapshot)
+    spotify = (Spotify(cfg.spotify_client_id, cfg.spotify_client_secret, cfg.spotify_refresh_token)
+               if cfg.spotify_client_id and cfg.spotify_client_secret and cfg.spotify_refresh_token else None)
+    alarm = Alarm(store, spotify, tell_owner=lambda t: outbox.add([cfg.tg_chat_id], t), tell_all=tg.send_text)
+    alarm.start_thread()
+    manager = CameraManager(store, tg, Detector(), cfg, save_snapshot, alarm=alarm)
     controller = Controller(tg, store, cfg.tg_chat_id, lambda: datetime.now(IST), services=Services(cfg, store),
                             background=lambda fn: threading.Thread(target=fn, daemon=True).start(),
-                            view_state=manager.view_state)
+                            view_state=manager.view_state, alarm=alarm)
     manager.sync()                      # start watching before anything that needs the internet
     main_beat = [time.monotonic()]
-    Watchdog(lambda: {"control loop": (main_beat[0], 600), "outbox": (outbox.beat, 300),
+    Watchdog(lambda: {"control loop": (main_beat[0], 600), "outbox": (outbox.beat, 300), "alarm": (alarm.beat, 300),
                       **manager.signs_of_life()}, cfg.heartbeat_url,
              tell=lambda text: outbox.add([cfg.tg_chat_id], text)).start()
     threading.Thread(target=_safe, args=(controller.refresh_menus,), daemon=True).start()          # Telegram's menu button, tailored to each person's role

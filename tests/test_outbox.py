@@ -8,7 +8,7 @@ class TG:
     def __init__(self):
         self.mode, self.sent, self.tried = "ok", [], []
 
-    def deliver(self, cid, text, jpg=None):
+    def deliver(self, cid, text, jpg=None, buttons=None):
         self.tried.append((cid, bool(jpg)))
         res = self.mode(cid, jpg) if callable(self.mode) else self.mode
         if res == "ok":

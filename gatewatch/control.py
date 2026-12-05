@@ -39,6 +39,7 @@ REGISTRY = [
     _c("pause", "Pause watching, e.g. /pause 2h or /pause until 06:00", label="Pause 1h", press="pause 1h"),
     _c("resume", "Start watching again", label="Resume"),
     _c("cameras", "List cameras and their settings", label="Cameras"),
+    _c("alarm", "The alarm: /alarm stop, /alarm now, /alarm auto on or off", label="Alarm"),
     _c("schedule", "Show watch hours (owner/admin can set them: /schedule 22:00-06:00)", label="Watch hours"),
     _c("help", "What I can do", label="Help"),
     _c("start", "Show the menu buttons", hidden=True),
@@ -79,7 +80,9 @@ USAGE_SCHEDULE = ("Set watch hours like /schedule 22:00-06:00 (HH:MM-HH:MM, over
                   "/schedule car always, /schedule car default.")
 
 class Controller:
-    def __init__(self, tg, store, owner_id, clock, services=None, background=None, view_state=None):
+    def __init__(self, tg, store, owner_id, clock, services=None, background=None, view_state=None, alarm=None):
+        self.alarm = alarm
+        self._raw = ""     # the message as typed (links are case-sensitive; commands are lowercased)
         self.tg, self.store, self.owner = tg, store, str(owner_id)
         self.view_state = view_state or (lambda name: "same")   # camera name -> same/shifted/lost/blind
         self.clock, self.services = clock, services
@@ -104,6 +107,7 @@ class Controller:
         name = nick or u.get("name") or "Someone"                           # nickname beats Telegram name
         if self._flow(cid, u):
             return
+        self._raw = text
         cmd, args = self._parse(text)
         handler = getattr(self, f"cmd_{cmd}", None) if cmd else None
         if handler is None:
@@ -443,6 +447,80 @@ class Controller:
             return self.tg.send(cid, "Use HH:MM, for example /reporttime 12:00.")
         self.store.set_setting("report_time", f"{m // 60:02d}:{m % 60:02d}")
         self.tg.send(cid, f"The daily report will now go out at {m // 60:02d}:{m % 60:02d} (India time).")
+
+    # alarm -------------------------------------------------------------------
+    def cmd_alarm(self, cid, name, args, role):
+        a = self.alarm
+        if a is None:
+            return self.tg.send(cid, "There's no alarm on this setup.")
+        sub = args[0] if args else ""
+        staff = role in STAFF
+        if sub in ("stop", "off", "silence"):
+            a.stop(name)
+            return self.tg.send(cid, "Stopping the alarm." if a.ready else "The alarm is off.")
+        if sub in ("now", "on", "ring", "start"):
+            if not staff:
+                return self.tg.send(cid, "Only the owner or an admin can set the alarm off. Ask them, or call.")
+            missing = a.missing()
+            if missing:
+                return self.tg.send(cid, "The alarm can't sound yet:\n" + "\n".join(missing))
+            a.start(f"set off by {name}")
+            return
+        if sub == "auto":
+            if not staff:
+                return self.tg.send(cid, "That's for the owner or an admin only.")
+            if len(args) < 2 or args[1] not in ("on", "off"):
+                return self.tg.send(cid, "Use /alarm auto on (nobody home) or /alarm auto off (someone home).")
+            self.store.set_setting("alarm_auto", args[1])
+            if args[1] == "on":
+                note = "\n\n⚠️ It can't sound yet:\n" + "\n".join(a.missing()) if a.missing() else ""
+                return self.tg.send(cid, "Automatic alarm ON: a person in a zone during watch hours (or a moved "
+                                         "camera, if /tamper on) sets it off, until someone sends /alarm stop." + note)
+            return self.tg.send(cid, "Automatic alarm OFF: it only sounds when the owner or an admin sends /alarm now.")
+        if sub == "song":
+            if not staff:
+                return self.tg.send(cid, "That's for the owner or an admin only.")
+            from .alarm import spotify_uri
+            raw = self._raw.split()
+            link = raw[2] if len(raw) > 2 else ""
+            if not spotify_uri(link):
+                return self.tg.send(cid, "Send /alarm song followed by a Spotify track or playlist link "
+                                         "(Share > Copy link in Spotify).")
+            self.store.set_setting("alarm_song", link)
+            return self.tg.send(cid, "Alarm song saved.")
+        if sub == "speaker":
+            if not staff:
+                return self.tg.send(cid, "That's for the owner or an admin only.")
+            if not a.ready:
+                return self.tg.send(cid, "Spotify isn't connected yet.")
+            try:
+                names = [d["name"] for d in a.spotify.devices()]
+            except Exception as e:
+                return self.tg.send(cid, f"Couldn't ask Spotify for speakers ({e}).")
+            if len(args) > 1 and args[1].isdigit() and int(args[1]) < len(names):
+                self.store.set_setting("alarm_device", names[int(args[1])])
+                return self.tg.send(cid, f"The alarm will play on '{names[int(args[1])]}'.")
+            if not names:
+                return self.tg.send(cid, "Spotify can't see any speaker right now. Say 'Alexa, play Spotify' to the "
+                                         "Echo once (so it shows up), then send /alarm speaker again.")
+            return self.tg.send(cid, "Which speaker should the alarm play on?",
+                                [[(n, f"alarm speaker {i}")] for i, n in enumerate(names)])
+        # no or unknown sub-command: show where things stand
+        lines = ["🚨 The alarm is SOUNDING (" + (self.store.get_setting("alarm_reason") or "") + ")."
+                 if a.ringing else "The alarm is quiet.",
+                 "Automatic: " + ("ON (nobody home)" if a.auto else "OFF (it only sounds when told to)") + ".",
+                 f"Speaker: {self.store.get_setting('alarm_device') or 'not chosen'}.",
+                 "Song: " + ("set" if self.store.get_setting("alarm_song") else "not set") + "."]
+        lines += [f"⚠️ {m}" for m in a.missing()]
+        if a.ringing:
+            buttons = [[("🔕 Stop alarm", "alarm stop")]]
+        elif staff:
+            buttons = [[("🚨 Sound it now", "alarm now")],
+                       [("Auto ON (away)", "alarm auto on"), ("Auto OFF (home)", "alarm auto off")]]
+        else:
+            buttons = None
+        self.tg.send(cid, "\n".join(lines) + ("\n\nOwner/admin: /alarm song <link>, /alarm speaker." if staff else ""),
+                     buttons)
 
     TAMPER_MODES = {
         "on": "ON: everyone is alerted if a camera is moved, turned away or covered, and the zone follows "

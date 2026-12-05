@@ -53,10 +53,12 @@ class Telegram:
             except Exception:
                 log.exception("outage note failed")
 
-    def deliver(self, chat_id, text, jpg=None):
+    def deliver(self, chat_id, text, jpg=None, buttons=None):
         """One try at sending. "ok"; "refused" (this chat or message will never work); or "retry"."""
         method = "sendPhoto" if jpg else "sendMessage"
         data = {"chat_id": str(chat_id), ("caption" if jpg else "text"): text}
+        if buttons:
+            data["reply_markup"] = _markup(buttons)
         kw = {"files": {"photo": ("frame.jpg", jpg, "image/jpeg")}} if jpg else {}
         try:
             r = requests.post(f"{self.base}/{method}", timeout=(10, 30), data=data, **kw)
@@ -89,17 +91,17 @@ class Telegram:
             data["reply_markup"] = _markup(buttons)
         return self._post("sendPhoto", data=data, files={"photo": ("frame.jpg", jpg, "image/jpeg")})
 
-    def send_photo(self, path, caption):
+    def send_photo(self, path, caption, buttons=None):
         """Alert photo to everyone who should get alerts."""
         if self.outbox:
-            return self.outbox.add(self.recipients(), caption, path)
+            return self.outbox.add(self.recipients(), caption, path, buttons)
         try:
             jpg = open(path, "rb").read()
         except OSError:
             jpg = None
         for cid in self.recipients():
-            if jpg is None or self.send_photo_bytes(cid, jpg, caption) is None:
-                self.send(cid, caption)           # photo missing or failed: still tell them
+            if jpg is None or self.send_photo_bytes(cid, jpg, caption, buttons) is None:
+                self.send(cid, caption, buttons)           # photo missing or failed: still tell them
 
     def answer_callback(self, callback_id):
         self._post("answerCallbackQuery", data={"callback_query_id": callback_id})

@@ -22,6 +22,7 @@ A small self-hosted watcher for IP cameras. It reads your camera's RTSP stream, 
 | Camera moved or covered | An alert if someone turns a camera away, knocks it or covers it. The zone follows a moved camera, and comes back by itself when the camera is put back: see [Moved or covered cameras](#moved-or-covered-cameras) |
 | Streams | Checks once whether the NVR sends a camera in SD or HD and stays on that one (many NVRs send only one). If it stops, it checks the other; if neither answers it retries every 30 seconds. The owner hears after 1 minute, everyone after 5 |
 | Reliability | Alerts are saved and retried until Telegram accepts them (owner first; late ones say so). It restarts itself if it gets stuck, and tells the owner about outages and time it was off. Set `HEARTBEAT_URL` in `.env` to ping an outside service every minute, which can warn you if the whole server or internet goes down |
+| Alarm | Plays a Spotify song at full volume on a speaker in the house (an Echo, say) and keeps it going until someone stops it from Telegram. Automatic when you're away (`/alarm auto on`), or only on command: see [Alarm](#alarm) |
 | Control from Telegram | Menu, pause/resume, watch hours, add family, redraw zones, scan for and add cameras: see [Controlling it from Telegram](#controlling-it-from-telegram) |
 
 All times are India time (a fixed UTC+5:30 offset). To use another timezone, change `IST` in `gatewatch/schedule.py` and `gatewatch/report.py`.
@@ -228,6 +229,25 @@ A change has to last about 40 seconds before it counts, so a person standing in 
 **Test mode first.** It starts in `/tamper test`: only the owner gets a note saying what it *would* have said, and nothing else changes. Leave it like that for a night or two. If it stays quiet (or only speaks up when a camera really moved), send `/tamper on`. `/tamper off` turns it off.
 
 If you re-aim a camera on purpose, redraw its zone with `/zone`. The new view becomes its home.
+
+### Alarm
+
+Gate Watch can sound an alarm in the house: a Spotify song of your choice, on repeat, at 100% volume, on any Spotify Connect speaker (an Amazon Echo works). Needs **Spotify Premium**.
+
+| You send | What happens |
+|---|---|
+| `/alarm auto on` | Nobody home: a person in a zone during watch hours, or a moved or covered camera (once `/tamper on`), sets the alarm off by itself |
+| `/alarm auto off` | Someone home: it only sounds when the owner or an admin sends `/alarm now` (or taps 🚨 under an alert) |
+| `/alarm stop` | Anyone approved can stop it (also the 🔕 button under alerts). Nothing else stops it |
+
+Saying "Alexa, stop", turning it down or unplugging the speaker doesn't count: it is checked every 30 seconds, started again, and the owner is told. It also keeps going after a restart.
+
+**Setup (once):**
+1. At [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard), create an app (Web API), with Redirect URI `http://127.0.0.1:8888/callback`. Note its Client ID and Client secret.
+2. On a computer with a browser: `python scripts/spotify_login.py <client id> <client secret>`, press Agree. It writes `spotify.env`.
+3. Copy its three `SPOTIFY_...` lines into the server's `.env` and restart: `docker compose up -d`.
+4. In Telegram: `/alarm song <Spotify link>` (Share > Copy link), then `/alarm speaker` and pick the speaker. If the Echo isn't listed, say "Alexa, play Spotify" to it once.
+5. Try it: `/alarm now`, then `/alarm stop`.
 
 ### Where settings live
 
